@@ -139,6 +139,17 @@ impl<'a> TenantOperations<'a> {
         self.pool
     }
 
+    pub async fn usage(&self, tenant: Uuid) -> Result<(i64, i64)> {
+        Ok(sqlx::query_as(
+            "SELECT quota_bytes, (SELECT COALESCE(SUM(size),0)::bigint FROM inodes
+             WHERE tenant_id=$1 AND inode_type='file') FROM tenants
+             WHERE tenant_id=$1 AND quota_bytes IS NOT NULL",
+        )
+        .bind(tenant)
+        .fetch_one(self.pool)
+        .await?)
+    }
+
     pub async fn expand_quota(&self, tenant: Uuid, bytes: i64) -> Result<Option<i64>> {
         anyhow::ensure!(bytes > 0, "Capacity must be positive");
         Ok(sqlx::query_scalar(

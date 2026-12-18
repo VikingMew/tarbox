@@ -35,6 +35,10 @@ impl<'a> TenantMapper<'a> {
             .await
     }
 
+    pub async fn volume_usage(&self, volume: &str) -> Result<(i64, i64)> {
+        self.tenant_ops.usage(self.parse_volume_id(volume)?).await
+    }
+
     /// Delete tenant for volume
     pub async fn delete_tenant_for_volume(&self, volume_id: &str) -> Result<()> {
         let tenant_id =

@@ -159,34 +159,22 @@ impl Node for NodeService {
         if self.mount_manager.mounted_at(&req.volume_id, &volume_path).await.is_none() {
             return Err(Status::not_found("Unknown mount"));
         }
-        // Get filesystem stats using statvfs
-        let stats = nix::sys::statvfs::statvfs(&volume_path)
-            .map_err(|e| Status::internal(format!("Failed to get volume stats: {}", e)))?;
-
-        let block_size = stats.block_size() as i64;
-        let total_bytes = stats.blocks() as i64 * block_size;
-        let available_bytes = stats.blocks_available() as i64 * block_size;
-        let used_bytes = total_bytes - available_bytes;
-
-        let total_inodes = stats.files() as i64;
-        let available_inodes = stats.files_free() as i64;
-        let used_inodes = total_inodes - available_inodes;
+        // Calling statvfs on our own FUSE session can block the runtime
+        // servicing that request. Report logical quota usage directly.
+        let (total_bytes, used_bytes) = self
+            .tenant_mapper
+            .volume_usage(&req.volume_id)
+            .await
+            .map_err(|e| Status::internal(e.to_string()))?;
+        let available_bytes = (total_bytes - used_bytes).max(0);
 
         Ok(Response::new(NodeGetVolumeStatsResponse {
-            usage: vec![
-                crate::csi::proto::VolumeUsage {
-                    total: total_bytes,
-                    available: available_bytes,
-                    used: used_bytes,
-                    unit: crate::csi::proto::volume_usage::Unit::Bytes as i32,
-                },
-                crate::csi::proto::VolumeUsage {
-                    total: total_inodes,
-                    available: available_inodes,
-                    used: used_inodes,
-                    unit: crate::csi::proto::volume_usage::Unit::Inodes as i32,
-                },
-            ],
+            usage: vec![crate::csi::proto::VolumeUsage {
+                total: total_bytes,
+                available: available_bytes,
+                used: used_bytes,
+                unit: crate::csi::proto::volume_usage::Unit::Bytes as i32,
+            }],
             volume_condition: None,
         }))
     }

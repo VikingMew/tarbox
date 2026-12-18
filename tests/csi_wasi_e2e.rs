@@ -68,6 +68,7 @@ async fn snapshot_quota_and_offset_isolation() -> anyhow::Result<()> {
     assert_eq!(fs.read_file("/file").await?, b"aXcde\0\0Z!");
     assert_eq!(snapshots.list_snapshots(first).await?[0].total_size, 5);
     use tarbox::storage::tenant::VolumeSource;
+    assert_eq!(mapper.volume_usage(&first.to_string()).await?, (12, 9));
     let restored =
         tenants.provision(Uuid::new_v4().to_string(), 12, Some(VolumeSource::Snapshot(id))).await?;
     let copied = tenants
