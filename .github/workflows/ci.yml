@@ -45,7 +45,7 @@ jobs:
       - name: Install Rust
         uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: "1.92"
+          toolchain: stable
           components: rustfmt, clippy
 
       - name: Install protobuf compiler
@@ -90,7 +90,7 @@ jobs:
       - name: Install Rust
         uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: "1.92"
+          toolchain: stable
 
       - name: Install cargo-audit
         run: cargo install cargo-audit

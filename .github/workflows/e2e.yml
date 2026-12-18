@@ -61,7 +61,7 @@ jobs:
       - name: Install Rust
         uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: "1.92"
+          toolchain: stable
 
       - name: Install protobuf compiler
         run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
@@ -106,6 +106,11 @@ jobs:
           cargo install sqlx-cli --no-default-features --features postgres
           sqlx database create || true
           sqlx migrate run
+
+      - name: Verify experimental mount chains
+        run: cargo test --features experimental-composition --test composition_e2e
+        env:
+          DATABASE_URL: postgres://postgres:postgres@localhost:5432/tarbox
 
       - name: Run unit tests
         run: cargo test --lib --verbose
@@ -160,7 +165,7 @@ jobs:
         run: |
           # Start CSI server in background
           DATABASE_URL="postgres://postgres:postgres@localhost:5432/tarbox" \
-            ./target/release/tarbox csi \
+            ./target/debug/tarbox csi \
             --mode=all \
             --endpoint=unix:///tmp/csi-test.sock \
             --node-id=test-node &
@@ -172,7 +177,7 @@ jobs:
             --csi.endpoint=/tmp/csi-test.sock \
             --csi.testvolumeparameters='csi.storage.k8s.io/pvc/namespace=default,csi.storage.k8s.io/pvc/name=sanity-test' \
             --ginkgo.skip="NodePublishVolume.*should work|NodeUnpublishVolume.*should work|NodeStageVolume.*should work|NodeUnstageVolume.*should work|should be idempotent" \
-            --ginkgo.v || true
+            --ginkgo.v
 
           # Cleanup
           kill $CSI_PID 2>/dev/null || true
