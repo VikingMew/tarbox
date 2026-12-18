@@ -1,3 +1,4 @@
+#[cfg(feature = "experimental-composition")]
 pub mod composition;
 pub mod config;
 pub mod csi;

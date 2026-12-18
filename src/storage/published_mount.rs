@@ -193,7 +193,8 @@ impl PublishedMountRepository for PgPublishedMountRepository {
 
         query.push_str(" ORDER BY created_at DESC");
 
-        let mut sql_query = sqlx::query(&query);
+        // Only fixed SQL fragments and positional parameter numbers are interpolated.
+        let mut sql_query = sqlx::query(sqlx::AssertSqlSafe(query));
         for binding in bindings {
             sql_query = sql_query.bind(Uuid::parse_str(&binding)?);
         }
@@ -248,7 +249,8 @@ impl PublishedMountRepository for PgPublishedMountRepository {
             bind_count + 1
         );
 
-        let mut query = sqlx::query(&query_str);
+        // Only fixed SQL fragments and positional parameter numbers are interpolated.
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(query_str));
 
         if let Some(desc) = &input.description {
             query = query.bind(desc);
@@ -328,38 +330,16 @@ impl PublishedMountRepository for PgPublishedMountRepository {
         publish_name: &str,
         accessor_tenant_id: Uuid,
     ) -> Result<ResolvedPublished> {
-        // Check access first
-        if !self.check_access(publish_name, accessor_tenant_id).await? {
-            return Err(anyhow!("AccessDenied: tenant does not have access to '{}'", publish_name));
-        }
-
-        let published = self
-            .get_published_by_name(publish_name)
-            .await?
-            .ok_or_else(|| anyhow!("Published mount not found"))?;
-
-        let layer_id = match &published.target {
-            PublishTarget::Layer(id) => *id,
-            PublishTarget::WorkingLayer => {
-                // Get current working layer from mount_entry
-                let mount: (Option<Uuid>,) = sqlx::query_as(
-                    "SELECT current_layer_id FROM mount_entries WHERE mount_entry_id = $1",
-                )
-                .bind(published.mount_entry_id)
-                .fetch_optional(&self.pool)
-                .await?
-                .ok_or_else(|| anyhow!("Mount entry not found"))?;
-
-                mount.0.ok_or_else(|| anyhow!("Working layer not initialized for this mount"))?
-            }
-        };
-
-        Ok(ResolvedPublished {
-            mount_entry_id: published.mount_entry_id,
-            owner_tenant_id: published.tenant_id,
-            layer_id,
-            is_working_layer: matches!(published.target, PublishTarget::WorkingLayer),
-        })
+        let (mount_entry_id,owner_tenant_id,layer_id,is_working_layer) = sqlx::query_as::<_,(Uuid,Uuid,Uuid,bool)>(
+        "SELECT m.mount_entry_id,m.tenant_id,l.layer_id,l.is_working
+         FROM published_mounts p JOIN mount_entries m USING (tenant_id,mount_entry_id)
+         JOIN layers l USING (tenant_id,mount_entry_id)
+         WHERE p.publish_name=$1 AND m.enabled AND (p.scope='public' OR p.tenant_id=$2 OR $2=ANY(p.allowed_tenants))
+         AND ((p.target_type='layer' AND p.layer_id=l.layer_id AND NOT l.is_working)
+           OR (p.target_type='working_layer' AND m.current_layer_id=l.layer_id AND l.is_working))")
+         .bind(publish_name).bind(accessor_tenant_id).fetch_optional(&self.pool).await?
+         .ok_or_else(|| anyhow!("Published layer unavailable or access denied"))?;
+        Ok(ResolvedPublished { mount_entry_id, owner_tenant_id, layer_id, is_working_layer })
     }
 }
 

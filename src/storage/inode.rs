@@ -135,7 +135,9 @@ impl<'a> InodeOperations<'a> {
         query.push_str(&updates.join(", "));
         query.push_str(" WHERE tenant_id = $1 AND inode_id = $2 RETURNING inode_id, tenant_id, parent_id, name, inode_type, mode, uid, gid, size, atime, mtime, ctime");
 
-        let mut q = sqlx::query_as::<_, Inode>(&query).bind(tenant_id).bind(inode_id);
+        // Only fixed SQL fragments and positional parameter numbers are interpolated.
+        let mut q =
+            sqlx::query_as::<_, Inode>(sqlx::AssertSqlSafe(query)).bind(tenant_id).bind(inode_id);
 
         if let Some(size) = input.size {
             q = q.bind(size);

@@ -265,7 +265,8 @@ impl MountEntryRepository for PgMountEntryRepository {
             bind_count + 1
         );
 
-        let mut query = sqlx::query(&query_str);
+        // Only fixed SQL fragments and positional parameter numbers are interpolated.
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(query_str));
 
         if let Some(mode) = input.mode {
             query = query.bind(mode.as_str());

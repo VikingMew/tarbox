@@ -44,7 +44,10 @@ pub struct DefaultPathResolver;
 
 impl PathResolver for DefaultPathResolver {
     fn resolve_path(&self, mounts: &[MountEntry], path: &Path) -> Result<ResolvedPath> {
-        // Find matching mount entry
+        anyhow::ensure!(
+            path.is_absolute() && !path.components().any(|c| c == std::path::Component::ParentDir),
+            "Invalid mount path"
+        );
         let mount = self.find_mount(mounts, path)?;
 
         // Compute relative path
@@ -110,11 +113,61 @@ impl DefaultPathResolver {
         Self
     }
 
+    /// Resolve from the requesting tenant's stored mounts. Direct references
+    /// stay within the tenant. Cross-tenant access requires publication.
+    pub async fn resolve_stored(
+        &self,
+        pool: &sqlx::PgPool,
+        tenant: Uuid,
+        path: &Path,
+    ) -> Result<ResolvedPath> {
+        use crate::storage::{
+            MountEntryRepository, PgMountEntryRepository, PgPublishedMountRepository,
+            PublishedMountRepository,
+        };
+        anyhow::ensure!(
+            path.is_absolute() && !path.components().any(|c| c == std::path::Component::ParentDir),
+            "Invalid mount path"
+        );
+        let mounts = PgMountEntryRepository::new(pool.clone()).list_mount_entries(tenant).await?;
+        let mount = self.find_mount(&mounts, path)?;
+        let relative_path = path.strip_prefix(&mount.virtual_path)?.to_path_buf();
+        let (tenant_id, layer_id, subpath) = match &mount.source {
+            MountSource::Published { publish_name, subpath } => {
+                let resolved = PgPublishedMountRepository::new(pool.clone())
+                    .resolve_published(publish_name, tenant)
+                    .await?;
+                (resolved.owner_tenant_id, resolved.layer_id, subpath)
+            }
+            MountSource::Layer { source_mount_id, layer_id, subpath } => {
+                let layer=sqlx::query_scalar::<_,Uuid>(
+                    "SELECT l.layer_id FROM layers l JOIN mount_entries m USING(tenant_id,mount_entry_id)
+                     WHERE m.tenant_id=$1 AND m.mount_entry_id=$2 AND m.enabled
+                     AND l.layer_id=COALESCE($3,m.current_layer_id) AND ($3 IS NOT NULL OR l.is_working)")
+                    .bind(tenant).bind(source_mount_id).bind(layer_id).fetch_one(pool).await?;
+                (tenant, layer, subpath)
+            }
+            _ => return self.resolve_path(&mounts, path),
+        };
+        anyhow::ensure!(!tenant_id.is_nil() && !layer_id.is_nil(), "Invalid layer identity");
+        let mut path = subpath.clone().unwrap_or_default();
+        anyhow::ensure!(
+            !path.components().any(|c| c == std::path::Component::ParentDir),
+            "Invalid source path"
+        );
+        path.push(&relative_path);
+        Ok(ResolvedPath {
+            mount_entry: mount.clone(),
+            relative_path,
+            source: ResolvedSource::Layer { tenant_id, layer_id, path },
+        })
+    }
+
     /// Find the mount entry that matches the given path
     fn find_mount<'a>(&self, mounts: &'a [MountEntry], path: &Path) -> Result<&'a MountEntry> {
         // First check for exact file mount match
         for mount in mounts {
-            if mount.is_file && mount.virtual_path == path {
+            if mount.enabled && mount.is_file && mount.virtual_path == path {
                 return Ok(mount);
             }
         }
@@ -125,7 +178,7 @@ impl DefaultPathResolver {
         let mut best_match_len = 0;
 
         for mount in mounts {
-            if !mount.is_file && path.starts_with(&mount.virtual_path) {
+            if mount.enabled && !mount.is_file && path.starts_with(&mount.virtual_path) {
                 let match_len = mount.virtual_path.as_os_str().len();
                 if match_len > best_match_len {
                     best_match = Some(mount);
@@ -146,34 +199,8 @@ impl DefaultPathResolver {
                 Ok(ResolvedSource::Host { full_path })
             }
 
-            MountSource::Layer { source_mount_id: _, layer_id, subpath } => {
-                // For now, we'll need the tenant_id from elsewhere
-                // This will be properly implemented when integrated with storage layer
-                let path = if let Some(sub) = subpath {
-                    sub.join(relative_path)
-                } else {
-                    relative_path.to_path_buf()
-                };
-
-                // Note: tenant_id should be resolved from source_mount_id
-                // For now, use a placeholder
-                Ok(ResolvedSource::Layer {
-                    tenant_id: Uuid::nil(),
-                    layer_id: layer_id.unwrap_or(Uuid::nil()),
-                    path,
-                })
-            }
-
-            MountSource::Published { publish_name: _, subpath } => {
-                // Will be resolved via LayerPublisher in Task 20
-                let path = if let Some(sub) = subpath {
-                    sub.join(relative_path)
-                } else {
-                    relative_path.to_path_buf()
-                };
-
-                // Placeholder - will be resolved properly
-                Ok(ResolvedSource::Layer { tenant_id: Uuid::nil(), layer_id: Uuid::nil(), path })
+            MountSource::Layer { .. } | MountSource::Published { .. } => {
+                anyhow::bail!("Layer resolution requires verified ownership and publication access")
             }
 
             MountSource::WorkingLayer => {

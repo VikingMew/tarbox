@@ -29,6 +29,21 @@ impl<'a> FileSystem<'a> {
             .await?
             .ok_or_else(|| FsError::PathNotFound("tenant not found".to_string()))?;
 
+        // The legacy write path only has a tenant-wide layer. Never silently
+        // route a composed tenant into it, even in builds without composition.
+        if sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM mount_entries WHERE tenant_id=$1 AND enabled)",
+        )
+        .bind(tenant_id)
+        .fetch_one(pool)
+        .await
+        .map_err(anyhow::Error::from)?
+        {
+            return Err(FsError::Storage(anyhow::anyhow!(
+                "Composed filesystem I/O is not supported"
+            )));
+        }
+
         // Initialize layer manager and ensure base layer exists
         let layer_manager = LayerManager::new(pool, tenant_id);
         let _base_layer =

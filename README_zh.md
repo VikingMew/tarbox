@@ -7,7 +7,7 @@
 [![CI](https://github.com/VikingMew/tarbox/workflows/CI/badge.svg)](https://github.com/VikingMew/tarbox/actions/workflows/ci.yml)
 [![E2E Tests](https://github.com/VikingMew/tarbox/workflows/E2E%20Tests/badge.svg)](https://github.com/VikingMew/tarbox/actions/workflows/e2e.yml)
 [![License: MPL-2.0](https://img.shields.io/badge/License-MPL2.0-blue.svg)](LICENSE)
-[![Rust](https://img.shields.io/badge/rust-1.92%2B-orange.svg)](https://www.rust-lang.org)
+[![Rust](https://img.shields.io/badge/rust-1.100%2B-orange.svg)](https://www.rust-lang.org)
 [![PostgreSQL](https://img.shields.io/badge/PostgreSQL-16%2B-336791.svg)](https://www.postgresql.org)
 
 [快速开始](#-快速开始) • [功能特性](#-功能特性) • [架构设计](#-架构设计) • [文档](#-文档)
@@ -30,7 +30,7 @@ Tarbox 是一个将所有数据存储在 PostgreSQL 中的 FUSE 文件系统。�
 
 **⚠️ Alpha 阶段**：Tarbox 目前处于 alpha 阶段。核心功能已可用并经过测试，但项目仍在积极开发中。我们欢迎早期用户测试并针对真实场景提供反馈！
 
-**当前状态**：核心文件系统、分层存储和 Kubernetes CSI 驱动已可用于生产。审计日志和 WASI 适配器正在开发中。
+**当前状态**：核心文件系统和分层存储已有实现。Kubernetes CSI、WASI 和审计集成仍在开发中。
 
 **平台支持**：完全支持 Linux。由于 `fuser` crate 的限制，macOS 支持尚不完整（需要 macFUSE 和条件编译）。详见 [Task 17](task/17-macos-fuse-support.md)。
 
@@ -38,7 +38,7 @@ Tarbox 是一个将所有数据存储在 PostgreSQL 中的 FUSE 文件系统。�
 
 ## ✨ 功能特性
 
-### ✅ 可用于生产
+### 已实现
 
 - **标准 POSIX 接口**：通过 FUSE 挂载为常规文件系统，使用任何 Unix 工具（vim、git、make 等）
 - **PostgreSQL 存储**：ACID 保证，使用 BLAKE3 的内容寻址去重，支持标准 SQL 查询
@@ -46,12 +46,11 @@ Tarbox 是一个将所有数据存储在 PostgreSQL 中的 FUSE 文件系统。�
 - **版本控制**：Docker 风格的层和 Git 风格的文本差异，可检查点和恢复任意状态
 - **智能文件存储**：文本文件行级 COW，二进制文件块级 COW，自动编码检测
 - **CLI + 挂载**：通过命令行管理或挂载为标准目录
-- **Kubernetes CSI 驱动**：作为 K8s 存储插件部署，支持快照和多租户隔离
-- **REST API**：HTTP/JSON API 用于远程访问
-- **gRPC API**：高性能 RPC 接口
 
 ### 🚧 开发中
 
+- Kubernetes CSI 使用 tonic 提供 gRPC 服务。通用 REST 和 gRPC 文件接口尚未实现，不能用于生产。
+- 组合存储实验功能默认关闭。使用 `cargo test --features experimental-composition --test composition_e2e` 验证数据库路径解析和挂载点层链。设置 DATABASE_URL 指向专用测试库。FileSystem 拒绝打开已启用组合挂载的租户。HTTP 和 CLI 组合命令待开发。
 - **审计日志集成**：数据库 schema 已完成，文件系统集成进行中
 - **WASI 适配器**：用于 WASI 运行时的文件描述符 API，crate 规划已完成
 - **性能优化**：LRU 缓存实现和查询调优
@@ -66,7 +65,7 @@ Tarbox 是一个将所有数据存储在 PostgreSQL 中的 FUSE 文件系统。�
 - PostgreSQL 16+
 - FUSE3 (Linux: `libfuse3-dev`)
 - Protocol Buffers 编译器 (Linux: `protobuf-compiler`)
-- Rust 1.92+（仅原生构建需要）
+- Rust 1.100+（仅原生构建需要）
 
 ### 方式一：Docker Compose（推荐）
 

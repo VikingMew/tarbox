@@ -24,17 +24,17 @@ Phase 3: 高级功能 (进行中)      ████████░░░░░�
 ├─ Task 11: 审计系统            📅 待开始
 └─ Task 12: 缓存优化            📅 待开始
 
-Phase 4: 云原生 (进行中)        ████░░░░░░░░░░░░░░░░ 20%
-├─ Task 13: Kubernetes CSI      📅 待开始
+Phase 4: 云原生（进行中）
+├─ Task 13: Kubernetes CSI      🚧 进行中
 ├─ Task 14: REST API            📅 待开始
 ├─ Task 15: gRPC API            📅 待开始
 ├─ Task 16: WASI 支持           ✅ 完成 (84% 覆盖率)
 └─ Task 17: macOS FUSE 支持     🚫 阻塞 (需要 macOS 环境)
 
-Phase 5: 文件系统组合 (计划中)  ░░░░░░░░░░░░░░░░░░░░ 0%
-├─ Task 19: 挂载条目基础设施     📅 待开始 (spec/18)
-├─ Task 20: Layer 发布机制      📅 待开始 (spec/18)
-├─ Task 21: 挂载点级别 Layer 链  📅 待开始 (spec/18)
+Phase 5: 文件系统组合（实验功能 experimental-composition，默认关闭）
+├─ Task 19: 挂载条目基础设施     🚧 进行中
+├─ Task 20: Layer 发布机制      🚧 进行中
+├─ Task 21: 挂载点级别 Layer 链  🚧 进行中
 ├─ Task 22: HTTP API 组合功能   📅 待开始 (spec/06)
 └─ Task 23: CLI 组合命令        📅 待开始 (spec/06)
 ```
@@ -213,7 +213,7 @@ Phase 5: 文件系统组合 (计划中)  ░░░░░░░░░░░░░
 ### ☸️ Phase 4: 云原生集成
 
 #### Task 13: Kubernetes CSI 驱动
-- **状态**: 计划中
+- **状态** 进行中，tonic 已实现 CSI 服务，尚需完整一致性验证
 - **优先级**: P2
 - **依赖**: Task 05 (FilesystemInterface), Task 08
 - **内容**:
@@ -225,6 +225,8 @@ Phase 5: 文件系统组合 (计划中)  ░░░░░░░░░░░░░
   - 多租户隔离
 - **预计工作量**: 3-4 周 (减少1周，得益于代码复用)
 - **关联 Spec**: **spec/14-filesystem-interface.md** (核心), spec/05-kubernetes-csi.md
+
+通用 REST/gRPC 文件接口尚未实现，不能用于生产。tonic 用于 CSI。已移除未使用的直接依赖，包括 axum、tower-http、kube、k8s-openapi、moka 和 criterion。
 
 #### Task 14: REST API
 - **状态**: 计划中
@@ -287,7 +289,7 @@ Phase 5: 文件系统组合 (计划中)  ░░░░░░░░░░░░░
 > 基于 spec/18 和 spec/06 的文件系统组合功能，支持多源挂载、Layer 发布、跨租户共享。
 
 #### Task 19: 挂载条目基础设施
-- **状态**: 计划中
+- **状态** 实验中，迁移和仓储已实现，FileSystem 组合读写待接入
 - **文件**: [19-mount-entries-foundation.md](19-mount-entries-foundation.md)
 - **优先级**: P1
 - **依赖**: Task 02, Task 06, Task 08
@@ -306,7 +308,7 @@ Phase 5: 文件系统组合 (计划中)  ░░░░░░░░░░░░░
   - 45+ 测试
 
 #### Task 20: Layer 发布机制
-- **状态**: 计划中
+- **状态** 实验中，已实现发布解析和访问检查
 - **文件**: [20-layer-publishing.md](20-layer-publishing.md)
 - **优先级**: P1
 - **依赖**: Task 19, Task 08
@@ -325,7 +327,7 @@ Phase 5: 文件系统组合 (计划中)  ░░░░░░░░░░░░░
   - 45+ 测试
 
 #### Task 21: 挂载点级别 Layer 链
-- **状态**: 计划中
+- **状态** 实验中，已实现挂载点层链及快照轮换
 - **文件**: [21-mount-level-layer-chains.md](21-mount-level-layer-chains.md)
 - **优先级**: P1
 - **依赖**: Task 19, Task 20, Task 08
@@ -501,13 +503,13 @@ cargo test
   - 性能调优
   - 生产环境就绪
 
-- **M4** (计划中): 云原生 - Task 13-16
+- **M4** (进行中): 云原生 - Task 13-16
   - Kubernetes CSI 驱动
   - REST/gRPC API 服务
   - WASI 支持
   - 云原生部署
 
-- **M5** (计划中): 文件系统组合 - Task 19-23
+- **M5** (实验中): 文件系统组合 - Task 19-23
   - 多源挂载 (Host/Layer/Published/WorkingLayer)
   - Layer 发布与访问控制
   - 挂载点级别 Layer 链

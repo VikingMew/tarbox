@@ -7,7 +7,7 @@
 [![CI](https://github.com/VikingMew/tarbox/workflows/CI/badge.svg)](https://github.com/VikingMew/tarbox/actions/workflows/ci.yml)
 [![E2E Tests](https://github.com/VikingMew/tarbox/workflows/E2E%20Tests/badge.svg)](https://github.com/VikingMew/tarbox/actions/workflows/e2e.yml)
 [![License: MPL-2.0](https://img.shields.io/badge/License-MPL2.0-blue.svg)](LICENSE)
-[![Rust](https://img.shields.io/badge/rust-1.92%2B-orange.svg)](https://www.rust-lang.org)
+[![Rust](https://img.shields.io/badge/rust-1.100%2B-orange.svg)](https://www.rust-lang.org)
 [![PostgreSQL](https://img.shields.io/badge/PostgreSQL-16%2B-336791.svg)](https://www.postgresql.org)
 
 [Quick Start](#-quick-start) • [Features](#-features) • [Architecture](#-architecture) • [Documentation](#-documentation)
@@ -30,7 +30,7 @@ Tarbox is a FUSE filesystem that stores everything in PostgreSQL. It's designed 
 
 **⚠️ Alpha Stage**: Tarbox is currently in alpha. Core features are functional and tested, but the project is under active development. We welcome early adopters to test and provide feedback on real-world use cases!
 
-**Current Status**: Core filesystem, layered storage, and Kubernetes CSI driver are production-ready. Audit logging and WASI adapter are under development.
+**Current status** — Core filesystem and layer storage are implemented. CSI, WASI and audit integration remain in development.
 
 **Platform Support**: Linux is fully supported. macOS support is incomplete due to `fuser` crate limitations (requires macFUSE and conditional compilation). See [Task 17](task/17-macos-fuse-support.md) for details.
 
@@ -38,7 +38,7 @@ Tarbox is a FUSE filesystem that stores everything in PostgreSQL. It's designed 
 
 ## ✨ Features
 
-### ✅ Production Ready
+### Implemented
 
 - **Standard POSIX Interface**: Mount as regular filesystem via FUSE, use any Unix tool (vim, git, make, etc.)
 - **PostgreSQL Storage**: ACID guarantees, content-addressed deduplication with BLAKE3, standard SQL queries
@@ -46,12 +46,11 @@ Tarbox is a FUSE filesystem that stores everything in PostgreSQL. It's designed 
 - **Version Control**: Docker-style layers with Git-like text diffs, checkpoint and restore any state
 - **Smart File Storage**: Line-level COW for text files, block-level COW for binaries, automatic encoding detection
 - **CLI + Mount**: Manage via command line or mount as standard directory
-- **Kubernetes CSI Driver**: Deploy as K8s storage plugin with snapshot support and multi-tenant isolation
-- **REST API**: HTTP/JSON API for remote access
-- **gRPC API**: High-performance RPC interface
 
 ### 🚧 In Development
 
+- Kubernetes CSI uses tonic for gRPC. General REST and gRPC filesystem APIs are planned and unavailable for production.
+- Composition is experimental and disabled by default. Set DATABASE_URL to a dedicated test database and run `cargo test --features experimental-composition --test composition_e2e` to exercise stored paths and mount layer chains. FileSystem rejects tenants with enabled mounts. HTTP and CLI composition commands are pending.
 - **Audit Logging Integration**: Database schema complete, filesystem integration in progress
 - **WASI Adapter**: File descriptor-based API for WASI runtimes, crate planning complete
 - **Performance Optimization**: LRU cache implementation and query tuning
@@ -66,7 +65,7 @@ Tarbox is a FUSE filesystem that stores everything in PostgreSQL. It's designed 
 - PostgreSQL 16+
 - FUSE3 (Linux: `libfuse3-dev`)
 - Protocol Buffers Compiler (Linux: `protobuf-compiler`)
-- Rust 1.92+ (only for native build)
+- Rust 1.100+ (only for native build)
 
 ### Option 1: Docker Compose (Recommended)
 

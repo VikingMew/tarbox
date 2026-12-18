@@ -180,7 +180,8 @@ impl<'a> AuditLogRepository for AuditLogOperations<'a> {
             query.push_str(&format!(" LIMIT ${}", param_count));
         }
 
-        let mut q = sqlx::query_as::<_, AuditLog>(&query).bind(input.tenant_id);
+        // Only fixed SQL fragments and positional parameter numbers are interpolated.
+        let mut q = sqlx::query_as::<_, AuditLog>(sqlx::AssertSqlSafe(query)).bind(input.tenant_id);
 
         if let Some(start) = input.start_time {
             q = q.bind(start);

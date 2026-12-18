@@ -389,5 +389,7 @@ mod tests {
 // Mount Entry Models (Filesystem Composition)
 // ============================================================================
 
+#[cfg(feature = "experimental-composition")]
 pub mod mount_entry;
+#[cfg(feature = "experimental-composition")]
 pub mod published_mount;
