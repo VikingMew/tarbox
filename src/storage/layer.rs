@@ -13,6 +13,53 @@ pub struct LayerOperations<'a> {
 }
 
 impl<'a> LayerOperations<'a> {
+    pub async fn create_csi_snapshot(&self, tenant: Uuid, name: &str) -> Result<Layer> {
+        let mut tx = self.pool.begin().await?;
+        let layer = Self::capture(&mut tx, tenant, name).await?;
+        tx.commit().await?;
+        Ok(layer)
+    }
+
+    pub(crate) async fn capture(
+        conn: &mut sqlx::PgConnection,
+        tenant: Uuid,
+        name: &str,
+    ) -> Result<Layer> {
+        // Wait for any quota-guarded writer before capturing its contents.
+        sqlx::query("SELECT tenant_id FROM tenants WHERE tenant_id=$1 AND quota_bytes IS NOT NULL FOR NO KEY UPDATE")
+            .bind(tenant).fetch_one(&mut *conn).await?;
+        // Snapshot size is the logical file size at creation, not a layer delta.
+        Ok(sqlx::query_as("INSERT INTO layers (tenant_id,parent_layer_id,layer_name,description,created_by,is_readonly,snapshot_bytes)
+          SELECT c.tenant_id,c.current_layer_id,$2,'Snapshot: ' || $2,'csi-driver',true,
+            (SELECT COALESCE(sum(size),0)::bigint FROM inodes WHERE tenant_id=$1 AND inode_type='file')
+          FROM tenant_current_layer c JOIN layers l ON l.tenant_id=c.tenant_id AND l.layer_id=c.current_layer_id
+          WHERE c.tenant_id=$1 AND l.mount_entry_id IS NULL
+          ON CONFLICT (tenant_id,layer_name) DO UPDATE SET layer_name=EXCLUDED.layer_name WHERE layers.snapshot_bytes IS NOT NULL
+          RETURNING layer_id,tenant_id,parent_layer_id,layer_name,description,file_count,snapshot_bytes AS total_size,status,is_readonly,tags,created_at,created_by,mount_entry_id,is_working")
+          .bind(tenant).bind(name).fetch_one(conn).await?)
+    }
+
+    pub async fn csi_snapshots(
+        &self,
+        tenant: Option<Uuid>,
+        id: Option<Uuid>,
+    ) -> Result<Vec<Layer>> {
+        Ok(sqlx::query_as("SELECT layer_id,tenant_id,parent_layer_id,layer_name,description,file_count,snapshot_bytes AS total_size,status,is_readonly,tags,created_at,created_by,mount_entry_id,is_working FROM layers
+        WHERE snapshot_bytes IS NOT NULL AND ($1::uuid IS NULL OR tenant_id=$1) AND ($2::uuid IS NULL OR layer_id=$2) ORDER BY created_at,layer_id")
+        .bind(tenant).bind(id).fetch_all(self.pool).await?)
+    }
+
+    pub async fn delete_csi_snapshot(&self, tenant: Uuid, id: Uuid) -> Result<()> {
+        sqlx::query(
+            "DELETE FROM layers WHERE tenant_id=$1 AND layer_id=$2 AND snapshot_bytes IS NOT NULL",
+        )
+        .bind(tenant)
+        .bind(id)
+        .execute(self.pool)
+        .await?;
+        Ok(())
+    }
+
     pub fn new(pool: &'a PgPool) -> Self {
         Self { pool }
     }

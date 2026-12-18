@@ -18,6 +18,7 @@ use uuid::Uuid;
 /// Manages file descriptors and provides POSIX-like API for WASM runtimes.
 pub struct WasiAdapter<'a> {
     /// Underlying filesystem implementation
+    write_lock: tokio::sync::Mutex<()>,
     fs: Arc<FileSystem<'a>>,
     /// Tenant ID for multi-tenancy
     tenant_id: Uuid,
@@ -30,7 +31,13 @@ pub struct WasiAdapter<'a> {
 impl<'a> WasiAdapter<'a> {
     /// Create a new WASI adapter
     pub fn new(fs: Arc<FileSystem<'a>>, tenant_id: Uuid, config: WasiConfig) -> Self {
-        Self { fs, tenant_id, fd_table: Arc::new(Mutex::new(FdTable::new())), config }
+        Self {
+            write_lock: tokio::sync::Mutex::new(()),
+            fs,
+            tenant_id,
+            fd_table: Arc::new(Mutex::new(FdTable::new())),
+            config,
+        }
     }
 
     /// Get the tenant ID
@@ -109,7 +116,8 @@ impl<'a> WasiAdapter<'a> {
     /// Write to a file descriptor
     pub async fn fd_write(&self, fd: u32, data: &[u8]) -> Result<usize, WasiError> {
         // Get file descriptor
-        let (path, _position, _can_write, _is_append) = {
+        let _guard = self.write_lock.lock().await;
+        let (path, position, append) = {
             let table = self.fd_table.lock().unwrap();
             let descriptor = table.get(fd)?;
 
@@ -121,13 +129,25 @@ impl<'a> WasiAdapter<'a> {
                 return Err(WasiError::IsDirectory);
             }
 
-            (descriptor.path.clone(), descriptor.position, true, descriptor.flags.append)
+            (descriptor.path.clone(), descriptor.position, descriptor.flags.append)
         };
 
-        // For now, we do a simple write (replace entire file)
-        // TODO: Implement proper offset-based writes
-        let result: FsResult<()> = self.fs.write_file(&path, data).await;
-        result.map_err(|e| WasiError::IoError(format!("Failed to write file: {}", e)))?;
+        if data.is_empty() {
+            return Ok(0);
+        }
+        let mut bytes = self.fs.read_file(&path).await?;
+        let start = if append {
+            bytes.len()
+        } else {
+            usize::try_from(position).map_err(|_| WasiError::InvalidArgument)?
+        };
+        let end = start.checked_add(data.len()).ok_or(WasiError::InvalidArgument)?;
+        if end > bytes.len() {
+            bytes.try_reserve_exact(end - bytes.len()).map_err(|_| WasiError::NoSpaceLeft)?;
+            bytes.resize(end, 0);
+        }
+        bytes[start..end].copy_from_slice(data);
+        self.fs.write_file(&path, &bytes).await?;
 
         let written = data.len();
 
@@ -135,7 +155,7 @@ impl<'a> WasiAdapter<'a> {
         {
             let mut table = self.fd_table.lock().unwrap();
             let descriptor = table.get_mut(fd)?;
-            descriptor.position += written as u64;
+            descriptor.position = end as u64;
         }
 
         Ok(written)

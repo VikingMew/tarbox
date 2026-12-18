@@ -1,5 +1,4 @@
-use crate::storage::traits::LayerRepository;
-use crate::storage::{CreateLayerInput, Layer, LayerOperations};
+use crate::storage::{Layer, LayerOperations};
 use anyhow::{Context, Result};
 use std::sync::Arc;
 use uuid::Uuid;
@@ -19,71 +18,37 @@ impl<'a> SnapshotManager<'a> {
     ///
     /// Creates a new layer on top of current layer
     pub async fn create_snapshot(&self, tenant_id: Uuid, snapshot_name: &str) -> Result<Layer> {
-        // Get current layer
-        let current_layer_id = self
-            .layer_ops
-            .get_current_layer(tenant_id)
-            .await?
-            .context("No current layer found for tenant")?;
-
-        // Create new layer as snapshot
-        let snapshot_layer = self
-            .layer_ops
-            .create(CreateLayerInput {
-                tenant_id,
-                parent_layer_id: Some(current_layer_id),
-                layer_name: snapshot_name.to_string(),
-                description: Some(format!("Snapshot: {}", snapshot_name)),
-                tags: None,
-                created_by: "csi-driver".to_string(),
-                mount_entry_id: None,
-                is_working: false,
-            })
-            .await
-            .context("Failed to create snapshot layer")?;
-
-        Ok(snapshot_layer)
+        self.layer_ops.create_csi_snapshot(tenant_id, snapshot_name).await
     }
 
-    /// Delete snapshot
     pub async fn delete_snapshot(&self, tenant_id: Uuid, snapshot_id: Uuid) -> Result<()> {
-        let _deleted = self
-            .layer_ops
-            .delete(tenant_id, snapshot_id)
-            .await
-            .context("Failed to delete snapshot layer")?;
+        self.layer_ops.delete_csi_snapshot(tenant_id, snapshot_id).await
+    }
 
+    pub async fn delete_by_id(&self, id: Uuid) -> Result<()> {
+        if let Some(layer) = self.layer_ops.csi_snapshots(None, Some(id)).await?.first() {
+            self.delete_snapshot(layer.tenant_id, id).await?;
+        }
         Ok(())
     }
 
-    /// List all snapshots (layers) for a tenant
     pub async fn list_snapshots(&self, tenant_id: Uuid) -> Result<Vec<Layer>> {
-        self.layer_ops.list(tenant_id).await.context("Failed to list snapshots")
+        self.layer_ops.csi_snapshots(Some(tenant_id), None).await
     }
 
-    /// Restore from snapshot
-    ///
-    /// Sets the specified layer as current layer
+    pub async fn filter(&self, tenant: Option<Uuid>, id: Option<Uuid>) -> Result<Vec<Layer>> {
+        self.layer_ops.csi_snapshots(tenant, id).await
+    }
+
+    /// Snapshot data is materialized into a new tenant when cloning.
+    /// Simply changing the active layer would expose unrelated live inodes.
     pub async fn restore_from_snapshot(&self, tenant_id: Uuid, snapshot_id: Uuid) -> Result<()> {
-        // Verify snapshot exists
-        self.layer_ops.get(tenant_id, snapshot_id).await?.context("Snapshot not found")?;
-
-        // Set as current layer
-        self.layer_ops
-            .set_current_layer(tenant_id, snapshot_id)
-            .await
-            .context("Failed to restore from snapshot")
+        self.get_snapshot(tenant_id, snapshot_id).await?.context("Snapshot not found")?;
+        anyhow::bail!("In-place restore is unsupported. Create a volume from this snapshot.")
     }
 
-    /// Get snapshot by ID (snapshot is just a layer)
-    pub async fn get_snapshot(
-        &self,
-        _tenant_id: Uuid,
-        _snapshot_id: Uuid,
-    ) -> Result<Option<Layer>> {
-        // LayerRepository::get requires tenant_id and layer_id
-        // But we can't implement this without proper storage access
-        Err(anyhow::anyhow!("get_snapshot not implemented - requires LayerRepository::get"))
+    pub async fn get_snapshot(&self, tenant: Uuid, id: Uuid) -> Result<Option<Layer>> {
+        Ok(self.layer_ops.csi_snapshots(Some(tenant), Some(id)).await?.pop())
     }
 }
 
@@ -96,12 +61,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_snapshot_manager_creation() {
-        let pool_result = sqlx::PgPool::connect("postgresql://test").await;
-        // This will fail at runtime but validates the structure
-        if pool_result.is_err() {
-            return; // Skip if no DB available
-        }
-        let pool = pool_result.unwrap();
+        let pool = sqlx::PgPool::connect_lazy("postgresql://test").unwrap();
         let layer_ops = Arc::new(LayerOperations::new(&pool));
         let _manager = SnapshotManager::new(layer_ops);
     }

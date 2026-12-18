@@ -1,4 +1,4 @@
-use crate::storage::traits::{LayerRepository, TenantRepository};
+use crate::storage::traits::TenantRepository;
 use crate::storage::{LayerOperations, TenantOperations};
 use anyhow::{Context, Result};
 use std::sync::Arc;
@@ -11,12 +11,14 @@ use uuid::Uuid;
 #[derive(Clone)]
 pub struct TenantMapper<'a> {
     tenant_ops: Arc<TenantOperations<'a>>,
-    layer_ops: Arc<LayerOperations<'a>>,
 }
 
 impl<'a> TenantMapper<'a> {
-    pub fn new(tenant_ops: Arc<TenantOperations<'a>>, layer_ops: Arc<LayerOperations<'a>>) -> Self {
-        Self { tenant_ops, layer_ops }
+    pub fn new(
+        tenant_ops: Arc<TenantOperations<'a>>,
+        _layer_ops: Arc<LayerOperations<'a>>,
+    ) -> Self {
+        Self { tenant_ops }
     }
 
     /// Create tenant from PVC
@@ -26,38 +28,11 @@ impl<'a> TenantMapper<'a> {
         &self,
         namespace: &str,
         pvc_name: &str,
-        _capacity_bytes: i64,
+        capacity_bytes: i64,
     ) -> Result<Uuid> {
-        let tenant_name = Self::format_tenant_name(namespace, pvc_name);
-
-        // Check if tenant already exists
-        if let Some(existing) = self.tenant_ops.get_by_name(&tenant_name).await? {
-            return Ok(existing.tenant_id);
-        }
-
-        // Create tenant
-        let tenant = self
-            .tenant_ops
-            .create(crate::storage::CreateTenantInput { tenant_name: tenant_name.clone() })
+        self.tenant_ops
+            .provision(Self::format_tenant_name(namespace, pvc_name), capacity_bytes, None)
             .await
-            .context("Failed to create tenant")?;
-
-        // Create base layer for tenant
-        self.layer_ops
-            .create(crate::storage::CreateLayerInput {
-                tenant_id: tenant.tenant_id,
-                parent_layer_id: None,
-                layer_name: "base".to_string(),
-                description: Some(format!("PVC: {}/{}", namespace, pvc_name)),
-                tags: None,
-                created_by: "csi-driver".to_string(),
-                mount_entry_id: None,
-                is_working: false,
-            })
-            .await
-            .context("Failed to create base layer")?;
-
-        Ok(tenant.tenant_id)
     }
 
     /// Delete tenant for volume
@@ -65,6 +40,9 @@ impl<'a> TenantMapper<'a> {
         let tenant_id =
             Uuid::parse_str(volume_id).context("Invalid volume_id format, expected UUID")?;
 
+        if !self.tenant_ops.get_by_id(tenant_id).await?.is_some_and(|t| t.quota_bytes.is_some()) {
+            return Ok(());
+        }
         let _deleted =
             self.tenant_ops.delete(tenant_id).await.context("Failed to delete tenant")?;
 

@@ -196,6 +196,13 @@ impl FilesystemInterface for TarboxBackend {
         Ok(Self::inode_to_attr(&inode))
     }
 
+    async fn rename_file(&self, from: &str, to: &str) -> FsResult<()> {
+        if Self::is_hook_path(from) || Self::is_hook_path(to) {
+            return Err(FsError::PermissionDenied("Cannot rename hooks".into()));
+        }
+        self.fs().await?.rename_file(from, to).await.map_err(map_fs_error)
+    }
+
     async fn delete_file(&self, path: &str) -> FsResult<()> {
         // Hook paths cannot be deleted
         if Self::is_hook_path(path) {

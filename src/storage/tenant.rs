@@ -8,22 +8,22 @@ use crate::types::{InodeId, TenantId};
 use super::models::{CreateTenantInput, Tenant};
 use super::traits::TenantRepository;
 
+#[derive(Clone, Copy)]
+pub enum VolumeSource {
+    Volume(Uuid),
+    Snapshot(Uuid),
+}
+
 pub struct TenantOperations<'a> {
     pool: &'a PgPool,
 }
 
 impl<'a> TenantOperations<'a> {
-    pub fn new(pool: &'a PgPool) -> Self {
-        Self { pool }
-    }
-}
-
-#[async_trait]
-impl<'a> TenantRepository for TenantOperations<'a> {
-    async fn create(&self, input: CreateTenantInput) -> Result<Tenant> {
+    async fn insert_tenant(
+        tx: &mut sqlx::PgConnection,
+        input: CreateTenantInput,
+    ) -> Result<Tenant> {
         let tenant_id = Uuid::new_v4();
-
-        let mut tx = self.pool.begin().await?;
 
         // Create tenant first with a placeholder root_inode_id
         // We'll update it after creating the root inode
@@ -64,7 +64,7 @@ impl<'a> TenantRepository for TenantOperations<'a> {
             UPDATE tenants
             SET root_inode_id = $2
             WHERE tenant_id = $1
-            RETURNING tenant_id, tenant_name, root_inode_id, created_at, updated_at
+            RETURNING tenant_id, tenant_name, root_inode_id, quota_bytes, created_at, updated_at
             "#,
         )
         .bind(tenant_id)
@@ -72,12 +72,101 @@ impl<'a> TenantRepository for TenantOperations<'a> {
         .fetch_one(&mut *tx)
         .await?;
 
+        Ok(tenant)
+    }
+
+    pub async fn provision(
+        &self,
+        name: String,
+        capacity: i64,
+        source: Option<VolumeSource>,
+    ) -> Result<Uuid> {
+        anyhow::ensure!(capacity > 0, "Capacity must be positive");
+        let mut tx = self.pool.begin().await?;
+        let source_id = source.map(|s| match s {
+            VolumeSource::Volume(id) | VolumeSource::Snapshot(id) => id,
+        });
+        if let Some((id, existing, quota)) = sqlx::query_as::<_, (Uuid, Option<Uuid>, Option<i64>)>(
+            "SELECT tenant_id,csi_source,quota_bytes FROM tenants WHERE tenant_name=$1",
+        )
+        .bind(&name)
+        .fetch_optional(&mut *tx)
+        .await?
+        {
+            anyhow::ensure!(
+                quota.is_some() && existing == source_id,
+                "Existing tenant conflicts with requested volume"
+            );
+            return Ok(id);
+        }
+        let tenant =
+            Self::insert_tenant(&mut tx, CreateTenantInput { tenant_name: name }).await?.tenant_id;
+        sqlx::query("UPDATE tenants SET quota_bytes=$2,csi_source=$3 WHERE tenant_id=$1")
+            .bind(tenant)
+            .bind(capacity)
+            .bind(source_id)
+            .execute(&mut *tx)
+            .await?;
+        let base=sqlx::query_scalar::<_,Uuid>("INSERT INTO layers(tenant_id,layer_name,created_by) VALUES ($1,'base','csi-driver') RETURNING layer_id").bind(tenant).fetch_one(&mut *tx).await?;
+        sqlx::query("INSERT INTO tenant_current_layer(tenant_id,current_layer_id) VALUES($1,$2)")
+            .bind(tenant)
+            .bind(base)
+            .execute(&mut *tx)
+            .await?;
+        if let Some(source) = source {
+            let snapshot = match source {
+                VolumeSource::Volume(owner) => {
+                    super::LayerOperations::capture(&mut tx, owner, &Uuid::new_v4().to_string())
+                        .await?
+                        .layer_id
+                }
+                VolumeSource::Snapshot(id) => id,
+            };
+            sqlx::query("SELECT clone_csi_contents($1,$2,$3)")
+                .bind(snapshot)
+                .bind(tenant)
+                .bind(base)
+                .execute(&mut *tx)
+                .await?;
+            if let VolumeSource::Volume(owner) = source {
+                sqlx::query("DELETE FROM layers WHERE tenant_id=$1 AND layer_id=$2 AND snapshot_bytes IS NOT NULL").bind(owner).bind(snapshot).execute(&mut *tx).await?;
+            }
+        }
+        tx.commit().await?;
+        Ok(tenant)
+    }
+    pub(crate) fn pool(&self) -> &PgPool {
+        self.pool
+    }
+
+    pub async fn expand_quota(&self, tenant: Uuid, bytes: i64) -> Result<Option<i64>> {
+        anyhow::ensure!(bytes > 0, "Capacity must be positive");
+        Ok(sqlx::query_scalar(
+            "UPDATE tenants SET quota_bytes=GREATEST(quota_bytes,$2),updated_at=now()
+            WHERE tenant_id=$1 AND quota_bytes IS NOT NULL RETURNING quota_bytes",
+        )
+        .bind(tenant)
+        .bind(bytes)
+        .fetch_optional(self.pool)
+        .await?)
+    }
+
+    pub fn new(pool: &'a PgPool) -> Self {
+        Self { pool }
+    }
+}
+
+#[async_trait]
+impl<'a> TenantRepository for TenantOperations<'a> {
+    async fn create(&self, input: CreateTenantInput) -> Result<Tenant> {
+        let mut tx = self.pool.begin().await?;
+        let tenant = Self::insert_tenant(&mut tx, input).await?;
         tx.commit().await?;
 
         tracing::info!(
             tenant_id = %tenant.tenant_id,
             tenant_name = %tenant.tenant_name,
-            root_inode_id = root_inode_id,
+            root_inode_id = tenant.root_inode_id,
             "Created new tenant with root inode"
         );
 
@@ -87,7 +176,7 @@ impl<'a> TenantRepository for TenantOperations<'a> {
     async fn get_by_id(&self, tenant_id: TenantId) -> Result<Option<Tenant>> {
         let tenant = sqlx::query_as::<_, Tenant>(
             r#"
-            SELECT tenant_id, tenant_name, root_inode_id, created_at, updated_at
+            SELECT tenant_id, tenant_name, root_inode_id, quota_bytes, created_at, updated_at
             FROM tenants
             WHERE tenant_id = $1
             "#,
@@ -102,7 +191,7 @@ impl<'a> TenantRepository for TenantOperations<'a> {
     async fn get_by_name(&self, tenant_name: &str) -> Result<Option<Tenant>> {
         let tenant = sqlx::query_as::<_, Tenant>(
             r#"
-            SELECT tenant_id, tenant_name, root_inode_id, created_at, updated_at
+            SELECT tenant_id, tenant_name, root_inode_id, quota_bytes, created_at, updated_at
             FROM tenants
             WHERE tenant_name = $1
             "#,
@@ -117,7 +206,7 @@ impl<'a> TenantRepository for TenantOperations<'a> {
     async fn list(&self) -> Result<Vec<Tenant>> {
         let tenants = sqlx::query_as::<_, Tenant>(
             r#"
-            SELECT tenant_id, tenant_name, root_inode_id, created_at, updated_at
+            SELECT tenant_id, tenant_name, root_inode_id, quota_bytes, created_at, updated_at
             FROM tenants
             ORDER BY created_at DESC
             "#,

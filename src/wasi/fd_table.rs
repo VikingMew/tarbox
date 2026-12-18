@@ -101,15 +101,8 @@ impl FileDescriptor {
             }
             1 => {
                 // SEEK_CUR
-                if offset < 0 {
-                    let abs_offset = (-offset) as u64;
-                    if abs_offset > self.position {
-                        return Err(WasiError::InvalidArgument);
-                    }
-                    self.position -= abs_offset;
-                } else {
-                    self.position += offset as u64;
-                }
+                self.position =
+                    self.position.checked_add_signed(offset).ok_or(WasiError::InvalidArgument)?;
             }
             2 => {
                 // SEEK_END - not supported without file size

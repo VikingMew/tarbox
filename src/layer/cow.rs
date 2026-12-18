@@ -104,6 +104,20 @@ impl<'a> CowHandler<'a> {
         }
     }
 
+    // Line mappings cascade on metadata deletion. Stale metadata otherwise
+    // hides binary blocks after a sparse write to a text file.
+    async fn clear_text_metadata(&self, inode_id: InodeId) -> Result<()> {
+        sqlx::query(
+            "DELETE FROM text_file_metadata WHERE tenant_id=$1 AND inode_id=$2 AND layer_id=$3",
+        )
+        .bind(self.tenant_id)
+        .bind(inode_id)
+        .bind(self.current_layer_id)
+        .execute(self.pool)
+        .await?;
+        Ok(())
+    }
+
     /// Write a binary file using block-level COW.
     async fn write_binary_file(
         &self,
@@ -132,6 +146,7 @@ impl<'a> CowHandler<'a> {
                 .await?;
         }
 
+        self.clear_text_metadata(inode_id).await?;
         let size_delta = data.len() as i64 - old_size as i64;
         let change_type = if is_new { ChangeType::Add } else { ChangeType::Modify };
 
@@ -174,28 +189,7 @@ impl<'a> CowHandler<'a> {
             self.calculate_line_diff(&old_lines, &new_lines)
         };
 
-        // Delete old text file data if exists (for overwrites)
-        if !is_new {
-            // Delete old line mappings
-            sqlx::query(
-                "DELETE FROM text_line_map WHERE tenant_id = $1 AND inode_id = $2 AND layer_id = $3"
-            )
-            .bind(self.tenant_id)
-            .bind(inode_id)
-            .bind(self.current_layer_id)
-            .execute(self.pool)
-            .await?;
-
-            // Delete old metadata
-            sqlx::query(
-                "DELETE FROM text_file_metadata WHERE tenant_id = $1 AND inode_id = $2 AND layer_id = $3"
-            )
-            .bind(self.tenant_id)
-            .bind(inode_id)
-            .bind(self.current_layer_id)
-            .execute(self.pool)
-            .await?;
-        }
+        self.clear_text_metadata(inode_id).await?;
 
         // Create text file metadata
         let has_trailing_newline = new_text.ends_with('\n') || new_text.ends_with("\r\n");

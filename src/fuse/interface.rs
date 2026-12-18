@@ -111,6 +111,9 @@ pub trait FilesystemInterface: Send + Sync {
     async fn read_file(&self, path: &str, offset: u64, size: u32) -> FsResult<Vec<u8>>;
     async fn write_file(&self, path: &str, offset: u64, data: &[u8]) -> FsResult<u32>;
     async fn create_file(&self, path: &str, mode: u32) -> FsResult<FileAttr>;
+    async fn rename_file(&self, _from: &str, _to: &str) -> FsResult<()> {
+        Err(FsError::NotSupported("rename".into()))
+    }
     async fn delete_file(&self, path: &str) -> FsResult<()>;
     async fn truncate(&self, path: &str, size: u64) -> FsResult<()>;
 

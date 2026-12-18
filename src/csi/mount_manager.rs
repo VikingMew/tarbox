@@ -1,36 +1,35 @@
-use crate::fs::FileSystem;
+use crate::fuse::{MountOptions, backend::TarboxBackend, mount};
+use crate::storage::{TenantOperations, TenantRepository};
 use anyhow::{Context, Result};
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::process::{Child, Command};
 use std::sync::Arc;
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
 /// Handle for an active FUSE mount
-#[derive(Debug)]
 pub struct MountHandle {
     pub tenant_id: Uuid,
     pub mount_path: PathBuf,
-    pub fuse_process: Option<Child>,
+    read_only: bool,
+    _session: fuser::BackgroundSession,
 }
 
 /// Manages FUSE mounts for CSI volumes
 #[derive(Clone)]
 pub struct MountManager<'a> {
-    #[allow(dead_code)] // Will be used for future FUSE operations
-    fs: Arc<FileSystem<'a>>,
-    active_mounts: Arc<Mutex<HashMap<String, MountHandle>>>,
+    tenants: Arc<TenantOperations<'a>>,
+    active_mounts: Arc<Mutex<HashMap<PathBuf, MountHandle>>>,
 }
 
 impl<'a> MountManager<'a> {
-    pub fn new(fs: Arc<FileSystem<'a>>) -> Self {
-        Self { fs, active_mounts: Arc::new(Mutex::new(HashMap::new())) }
+    pub fn new(tenants: Arc<TenantOperations<'a>>) -> Self {
+        Self { tenants, active_mounts: Arc::new(Mutex::new(HashMap::new())) }
     }
 
     /// Mount a volume at the specified path
     ///
-    /// For CSI, we spawn a FUSE process in the background
+    /// Keep the session alive until the corresponding CSI unmount.
     pub async fn mount(
         &self,
         volume_id: &str,
@@ -40,128 +39,80 @@ impl<'a> MountManager<'a> {
     ) -> Result<()> {
         let mut mounts = self.active_mounts.lock().await;
 
-        // Check if already mounted
-        if mounts.contains_key(volume_id) {
+        anyhow::ensure!(Uuid::parse_str(volume_id)? == tenant_id, "Volume tenant mismatch");
+        let tenant = self.tenants.get_by_id(tenant_id).await?.context("Unknown volume tenant")?;
+        anyhow::ensure!(tenant.quota_bytes.is_some(), "Not a CSI tenant");
+        anyhow::ensure!(target_path.is_absolute(), "Absolute path required");
+        if let Some(existing) = mounts.get(&target_path) {
+            anyhow::ensure!(
+                existing.tenant_id == tenant_id && existing.read_only == read_only,
+                "Conflicting mount"
+            );
             return Ok(());
         }
-
-        // Create mount point if not exists
-        tokio::fs::create_dir_all(&target_path).await.context("Failed to create mount point")?;
-
-        // Spawn FUSE mount process
-        let mut cmd = Command::new("tarbox");
-        cmd.arg("--tenant").arg(tenant_id.to_string()).arg("mount").arg(&target_path);
-
-        if read_only {
-            cmd.arg("--read-only");
-        }
-
-        let child = cmd.spawn().context("Failed to spawn FUSE mount process")?;
-
-        // Store mount handle
+        tokio::fs::create_dir_all(&target_path).await?;
+        let backend = TarboxBackend::new(Arc::new(self.tenants.pool().clone()), tenant_id).await?;
+        let session = mount(
+            Arc::new(backend),
+            &target_path,
+            MountOptions { read_only, ..Default::default() },
+        )?;
         mounts.insert(
-            volume_id.to_string(),
-            MountHandle { tenant_id, mount_path: target_path.clone(), fuse_process: Some(child) },
+            target_path.clone(),
+            MountHandle { tenant_id, mount_path: target_path, read_only, _session: session },
         );
-
         Ok(())
     }
 
-    /// Unmount a volume
-    pub async fn unmount(&self, volume_id: &str) -> Result<()> {
+    pub async fn unmount_path(&self, volume: &str, path: &std::path::Path) -> Result<()> {
         let mut mounts = self.active_mounts.lock().await;
-
-        if let Some(mut handle) = mounts.remove(volume_id) {
-            // Kill FUSE process
-            if let Some(mut child) = handle.fuse_process.take() {
-                child.kill().context("Failed to kill FUSE process")?;
-                child.wait().context("Failed to wait for FUSE process")?;
-            }
-
-            // Unmount filesystem
-            let status = Command::new("fusermount")
-                .arg("-u")
-                .arg(&handle.mount_path)
-                .status()
-                .context("Failed to unmount")?;
-
-            if !status.success() {
-                anyhow::bail!("fusermount failed with status: {}", status);
+        if let Some(handle) = mounts.get(path) {
+            anyhow::ensure!(handle.tenant_id.to_string() == volume, "Volume mismatch");
+            drop(mounts.remove(path));
+            if path.exists() {
+                tokio::fs::remove_dir(path).await?;
             }
         }
-
         Ok(())
     }
 
-    /// Check if a volume is mounted
-    pub async fn is_mounted(&self, volume_id: &str) -> bool {
-        let mounts = self.active_mounts.lock().await;
-        mounts.contains_key(volume_id)
+    pub async fn mounted_at(&self, volume: &str, path: &std::path::Path) -> Option<bool> {
+        self.active_mounts
+            .lock()
+            .await
+            .get(path)
+            .filter(|h| h.tenant_id.to_string() == volume)
+            .map(|h| h.read_only)
     }
 
-    /// Get mount path for a volume
-    pub async fn get_mount_path(&self, volume_id: &str) -> Option<PathBuf> {
-        let mounts = self.active_mounts.lock().await;
-        mounts.get(volume_id).map(|h| h.mount_path.clone())
+    pub async fn is_mounted(&self, volume: &str) -> bool {
+        self.active_mounts.lock().await.values().any(|h| h.tenant_id.to_string() == volume)
     }
 
-    /// Cleanup all mounts
-    pub async fn cleanup_all(&self) -> Result<()> {
-        let volume_ids: Vec<String> = {
-            let mounts = self.active_mounts.lock().await;
-            mounts.keys().cloned().collect()
-        };
-
-        for volume_id in volume_ids {
-            if let Err(e) = self.unmount(&volume_id).await {
-                tracing::warn!("Failed to unmount {}: {}", volume_id, e);
-            }
-        }
-
-        Ok(())
+    pub async fn cleanup_all(&self) {
+        self.active_mounts.lock().await.clear();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use uuid::Uuid;
 
     #[tokio::test]
     async fn test_mount_manager_creation() {
-        // Mock filesystem - this requires database connection
-        // For unit tests, we just verify structure
-        let pool_result = sqlx::PgPool::connect("postgresql://test").await;
-        if pool_result.is_err() {
-            return; // Skip if no DB
-        }
-        let pool = pool_result.unwrap();
-
-        let tenant_id = Uuid::new_v4();
-        let fs_result = FileSystem::new(&pool, tenant_id).await;
-        if fs_result.is_err() {
-            return; // Skip if initialization fails
-        }
-        let fs = Arc::new(fs_result.unwrap());
-        let _manager = MountManager::new(fs);
-    }
-
-    #[tokio::test]
-    async fn test_is_mounted_empty() {
-        let pool_result = sqlx::PgPool::connect("postgresql://test").await;
-        if pool_result.is_err() {
-            return;
-        }
-        let pool = pool_result.unwrap();
-
-        let tenant_id = Uuid::new_v4();
-        let fs_result = FileSystem::new(&pool, tenant_id).await;
-        if fs_result.is_err() {
-            return;
-        }
-        let fs = Arc::new(fs_result.unwrap());
-        let manager = MountManager::new(fs);
-
+        let pool = sqlx::PgPool::connect_lazy("postgresql://test").unwrap();
+        let manager = MountManager::new(Arc::new(TenantOperations::new(&pool)));
         assert!(!manager.is_mounted("test-volume").await);
+    }
+    #[tokio::test]
+    async fn rejects_volume_tenant_mismatch_before_spawn() {
+        let pool = sqlx::PgPool::connect_lazy("postgresql://test").unwrap();
+        let manager = MountManager::new(Arc::new(TenantOperations::new(&pool)));
+        assert!(
+            manager
+                .mount(&Uuid::new_v4().to_string(), Uuid::new_v4(), PathBuf::new(), false)
+                .await
+                .is_err()
+        );
     }
 }

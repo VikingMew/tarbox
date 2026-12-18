@@ -33,6 +33,40 @@ impl ControllerService {
         Self { tenant_mapper, snapshot_manager, tenant_ops }
     }
 
+    fn page<T>(mut rows: Vec<T>, token: &str, max: i32) -> Result<(Vec<T>, String), Status> {
+        if max < 0 {
+            return Err(Status::invalid_argument("Negative max_entries"));
+        }
+        let offset = if token.is_empty() {
+            0
+        } else {
+            token.parse::<usize>().map_err(|_| Status::aborted("Invalid token"))?
+        };
+        if offset > rows.len() {
+            return Err(Status::aborted("Unknown token"));
+        }
+        let mut rows = rows.split_off(offset);
+        let mut next = String::new();
+        if max > 0 && rows.len() > max as usize {
+            rows.truncate(max as usize);
+            next = (offset + rows.len()).to_string();
+        }
+        Ok((rows, next))
+    }
+
+    fn to_snapshot(layer: crate::storage::Layer) -> Snapshot {
+        Snapshot {
+            snapshot_id: layer.layer_id.to_string(),
+            source_volume_id: layer.tenant_id.to_string(),
+            creation_time: Some(prost_types::Timestamp {
+                seconds: layer.created_at.timestamp(),
+                nanos: 0,
+            }),
+            ready_to_use: true,
+            size_bytes: layer.total_size,
+            group_snapshot_id: String::new(),
+        }
+    }
     fn extract_pvc_info(
         parameters: &std::collections::HashMap<String, String>,
     ) -> (String, String) {
@@ -56,8 +90,50 @@ impl Controller for ControllerService {
     ) -> Result<Response<CreateVolumeResponse>, Status> {
         let req = request.into_inner();
 
-        // Extract PVC information
-        let (namespace, pvc_name) = Self::extract_pvc_info(&req.parameters);
+        if req.name.is_empty() || req.volume_capabilities.is_empty() {
+            return Err(Status::invalid_argument("Name and volume capabilities required"));
+        }
+        use crate::csi::proto::volume_content_source::Type;
+        use crate::storage::tenant::VolumeSource;
+        let source = match req.volume_content_source.as_ref().and_then(|s| s.r#type.as_ref()) {
+            Some(Type::Volume(v)) => {
+                let id = Uuid::parse_str(&v.volume_id)
+                    .map_err(|_| Status::not_found("Unknown volume"))?;
+                if self
+                    .tenant_ops
+                    .get_by_id(id)
+                    .await
+                    .map_err(|e| Status::internal(e.to_string()))?
+                    .and_then(|t| t.quota_bytes)
+                    .is_none()
+                {
+                    return Err(Status::not_found("Unknown volume"));
+                }
+                Some(VolumeSource::Volume(id))
+            }
+            Some(Type::Snapshot(v)) => {
+                let id = Uuid::parse_str(&v.snapshot_id)
+                    .map_err(|_| Status::not_found("Unknown snapshot"))?;
+                if self
+                    .snapshot_manager
+                    .filter(None, Some(id))
+                    .await
+                    .map_err(|e| Status::internal(e.to_string()))?
+                    .is_empty()
+                {
+                    return Err(Status::not_found("Unknown snapshot"));
+                }
+                Some(VolumeSource::Snapshot(id))
+            }
+            None if req.volume_content_source.is_some() => {
+                return Err(Status::invalid_argument("Empty source"));
+            }
+            None => None,
+        };
+        let (namespace, mut pvc_name) = Self::extract_pvc_info(&req.parameters);
+        if !req.parameters.contains_key("csi.storage.k8s.io/pvc/name") {
+            pvc_name = format!("csi-{}", blake3::hash(req.name.as_bytes()));
+        }
 
         // Get capacity (default to 1GB if not specified)
         let capacity_bytes = req
@@ -66,19 +142,48 @@ impl Controller for ControllerService {
             .and_then(|r| r.required_bytes.into())
             .unwrap_or(1024 * 1024 * 1024); // 1GB default
 
+        if let Some(range) = &req.capacity_range
+            && (range.required_bytes < 0
+                || range.limit_bytes < 0
+                || (range.limit_bytes > 0 && range.required_bytes > range.limit_bytes))
+        {
+            return Err(Status::invalid_argument("Invalid capacity range"));
+        }
+        let capacity_bytes = if capacity_bytes == 0 {
+            req.capacity_range.as_ref().map(|r| r.limit_bytes).filter(|v| *v > 0).unwrap_or(1 << 30)
+        } else {
+            capacity_bytes
+        };
         // Create tenant
         let tenant_id = self
-            .tenant_mapper
-            .create_tenant_from_pvc(&namespace, &pvc_name, capacity_bytes)
+            .tenant_ops
+            .provision(
+                TenantMapper::format_tenant_name(&namespace, &pvc_name),
+                capacity_bytes,
+                source,
+            )
             .await
             .map_err(|e| Status::internal(format!("Failed to create tenant: {}", e)))?;
 
+        let capacity_bytes = self
+            .tenant_ops
+            .get_by_id(tenant_id)
+            .await
+            .map_err(|e| Status::internal(e.to_string()))?
+            .and_then(|t| t.quota_bytes)
+            .ok_or_else(|| Status::failed_precondition("Missing volume quota"))?;
+        if let Some(range) = req.capacity_range
+            && (capacity_bytes < range.required_bytes
+                || (range.limit_bytes > 0 && capacity_bytes > range.limit_bytes))
+        {
+            return Err(Status::already_exists("Incompatible volume capacity"));
+        }
         // Create volume response
         let volume = Volume {
             volume_id: tenant_id.to_string(),
             capacity_bytes,
             volume_context: req.parameters,
-            content_source: None,
+            content_source: req.volume_content_source,
             accessible_topology: vec![],
         };
 
@@ -91,6 +196,12 @@ impl Controller for ControllerService {
     ) -> Result<Response<DeleteVolumeResponse>, Status> {
         let req = request.into_inner();
 
+        if req.volume_id.is_empty() {
+            return Err(Status::invalid_argument("Volume ID required"));
+        }
+        if Uuid::parse_str(&req.volume_id).is_err() {
+            return Ok(Response::new(DeleteVolumeResponse {}));
+        }
         self.tenant_mapper
             .delete_tenant_for_volume(&req.volume_id)
             .await
@@ -123,11 +234,14 @@ impl Controller for ControllerService {
     ) -> Result<Response<ValidateVolumeCapabilitiesResponse>, Status> {
         let req = request.into_inner();
 
+        if req.volume_id.is_empty() || req.volume_capabilities.is_empty() {
+            return Err(Status::invalid_argument("Volume and capabilities required"));
+        }
         // Parse volume ID
         let tenant_id = self
             .tenant_mapper
             .parse_volume_id(&req.volume_id)
-            .map_err(|e| Status::invalid_argument(format!("Invalid volume_id: {}", e)))?;
+            .map_err(|e| Status::not_found(format!("Unknown volume_id: {}", e)))?;
 
         // Check if tenant exists
         let _tenant = self
@@ -153,7 +267,7 @@ impl Controller for ControllerService {
         &self,
         request: Request<ListVolumesRequest>,
     ) -> Result<Response<ListVolumesResponse>, Status> {
-        let _req = request.into_inner();
+        let req = request.into_inner();
 
         // List all tenants
         let tenants = self
@@ -164,10 +278,11 @@ impl Controller for ControllerService {
 
         let entries: Vec<_> = tenants
             .into_iter()
+            .filter(|tenant| tenant.quota_bytes.is_some())
             .map(|tenant| crate::csi::proto::list_volumes_response::Entry {
                 volume: Some(Volume {
                     volume_id: tenant.tenant_id.to_string(),
-                    capacity_bytes: 0, // Capacity is managed at PVC level, not stored in tenant
+                    capacity_bytes: tenant.quota_bytes.unwrap_or_default(),
                     volume_context: Default::default(),
                     content_source: None,
                     accessible_topology: vec![],
@@ -176,7 +291,8 @@ impl Controller for ControllerService {
             })
             .collect();
 
-        Ok(Response::new(ListVolumesResponse { entries, next_token: String::new() }))
+        let (entries, next_token) = Self::page(entries, &req.starting_token, req.max_entries)?;
+        Ok(Response::new(ListVolumesResponse { entries, next_token }))
     }
 
     async fn get_capacity(
@@ -229,25 +345,24 @@ impl Controller for ControllerService {
             .parse_volume_id(&req.source_volume_id)
             .map_err(|e| Status::invalid_argument(format!("Invalid volume_id: {}", e)))?;
 
+        if req.name.is_empty() {
+            return Err(Status::invalid_argument("Missing snapshot name"));
+        }
         // Create snapshot
-        let layer = self
-            .snapshot_manager
-            .create_snapshot(tenant_id, &req.name)
-            .await
-            .map_err(|e| Status::internal(format!("Failed to create snapshot: {}", e)))?;
+        let layer =
+            self.snapshot_manager.create_snapshot(tenant_id, &req.name).await.map_err(|e| {
+                match e.downcast_ref::<sqlx::Error>() {
+                    Some(sqlx::Error::Database(db)) if db.is_unique_violation() => {
+                        Status::already_exists("Snapshot name in use")
+                    }
+                    Some(sqlx::Error::RowNotFound) => {
+                        Status::not_found("Source volume unavailable")
+                    }
+                    _ => Status::internal(e.to_string()),
+                }
+            })?;
 
-        let snapshot = Snapshot {
-            snapshot_id: layer.layer_id.to_string(),
-            source_volume_id: req.source_volume_id,
-            creation_time: Some(prost_types::Timestamp {
-                seconds: layer.created_at.timestamp(),
-                nanos: 0,
-            }),
-            ready_to_use: true,
-            size_bytes: 0, // TODO: calculate actual size
-            group_snapshot_id: String::new(),
-        };
-
+        let snapshot = Self::to_snapshot(layer);
         Ok(Response::new(CreateSnapshotResponse { snapshot: Some(snapshot) }))
     }
 
@@ -258,14 +373,17 @@ impl Controller for ControllerService {
         let req = request.into_inner();
 
         // Parse snapshot ID
-        let _snapshot_id = Uuid::parse_str(&req.snapshot_id)
-            .map_err(|e| Status::invalid_argument(format!("Invalid snapshot_id: {}", e)))?;
+        if req.snapshot_id.is_empty() {
+            return Err(Status::invalid_argument("Snapshot ID required"));
+        }
+        let Ok(snapshot_id) = Uuid::parse_str(&req.snapshot_id) else {
+            return Ok(Response::new(DeleteSnapshotResponse {}));
+        };
 
-        // We need tenant_id, which we don't have in the request
-        // For now, we'll try to find it from the snapshot
-        // In production, we'd need to store snapshot metadata separately
-
-        // TODO: Implement proper snapshot deletion with tenant lookup
+        self.snapshot_manager
+            .delete_by_id(snapshot_id)
+            .await
+            .map_err(|e| Status::internal(e.to_string()))?;
 
         Ok(Response::new(DeleteSnapshotResponse {}))
     }
@@ -276,41 +394,33 @@ impl Controller for ControllerService {
     ) -> Result<Response<ListSnapshotsResponse>, Status> {
         let req = request.into_inner();
 
-        // If source_volume_id is provided, list snapshots for that volume
-        if !req.source_volume_id.is_empty() {
-            let tenant_id = self
-                .tenant_mapper
-                .parse_volume_id(&req.source_volume_id)
-                .map_err(|e| Status::invalid_argument(format!("Invalid volume_id: {}", e)))?;
-
-            let layers = self
-                .snapshot_manager
-                .list_snapshots(tenant_id)
-                .await
-                .map_err(|e| Status::internal(format!("Failed to list snapshots: {}", e)))?;
-
-            let entries: Vec<_> = layers
-                .into_iter()
-                .map(|layer| crate::csi::proto::list_snapshots_response::Entry {
-                    snapshot: Some(Snapshot {
-                        snapshot_id: layer.layer_id.to_string(),
-                        source_volume_id: req.source_volume_id.clone(),
-                        creation_time: Some(prost_types::Timestamp {
-                            seconds: layer.created_at.timestamp(),
-                            nanos: 0,
-                        }),
-                        ready_to_use: true,
-                        size_bytes: 0,
-                        group_snapshot_id: String::new(),
-                    }),
-                })
-                .collect();
-
-            return Ok(Response::new(ListSnapshotsResponse { entries, next_token: String::new() }));
+        if [&req.source_volume_id, &req.snapshot_id]
+            .iter()
+            .any(|id| !id.is_empty() && Uuid::parse_str(id).is_err())
+        {
+            return Ok(Response::new(ListSnapshotsResponse::default()));
         }
+        let parse = |id: &str| {
+            if id.is_empty() {
+                Ok(None)
+            } else {
+                Uuid::parse_str(id).map(Some).map_err(|_| Status::invalid_argument("Invalid UUID"))
+            }
+        };
+        let layers = self
+            .snapshot_manager
+            .filter(parse(&req.source_volume_id)?, parse(&req.snapshot_id)?)
+            .await
+            .map_err(|e| Status::internal(e.to_string()))?;
+        let entries: Vec<_> = layers
+            .into_iter()
+            .map(|layer| crate::csi::proto::list_snapshots_response::Entry {
+                snapshot: Some(Self::to_snapshot(layer)),
+            })
+            .collect();
 
-        // List all snapshots (not implemented for now)
-        Ok(Response::new(ListSnapshotsResponse { entries: vec![], next_token: String::new() }))
+        let (entries, next_token) = Self::page(entries, &req.starting_token, req.max_entries)?;
+        Ok(Response::new(ListSnapshotsResponse { entries, next_token }))
     }
 
     async fn controller_expand_volume(
@@ -325,17 +435,23 @@ impl Controller for ControllerService {
             .parse_volume_id(&req.volume_id)
             .map_err(|e| Status::invalid_argument(format!("Invalid volume_id: {}", e)))?;
 
-        // Get new capacity
-        let new_capacity = req
-            .capacity_range
-            .as_ref()
-            .and_then(|r| r.required_bytes.into())
-            .ok_or_else(|| Status::invalid_argument("Missing required_bytes"))?;
-
-        // Update tenant quota
-        // TODO: Implement quota update in TenantOperations when quota tracking is added
-        // For now, we accept any expansion request since Tarbox doesn't enforce hard quotas
-        let _ = tenant_id; // Silencing unused warning until quota is implemented
+        let range =
+            req.capacity_range.ok_or_else(|| Status::invalid_argument("Missing capacity range"))?;
+        if range.required_bytes <= 0
+            || range.limit_bytes < 0
+            || (range.limit_bytes > 0 && range.limit_bytes < range.required_bytes)
+        {
+            return Err(Status::invalid_argument("Invalid capacity range"));
+        }
+        let new_capacity = self
+            .tenant_ops
+            .expand_quota(tenant_id, range.required_bytes)
+            .await
+            .map_err(|e| Status::internal(e.to_string()))?
+            .ok_or_else(|| Status::not_found("Volume not found"))?;
+        if range.limit_bytes > 0 && new_capacity > range.limit_bytes {
+            return Err(Status::out_of_range("Existing capacity exceeds limit"));
+        }
 
         Ok(Response::new(ControllerExpandVolumeResponse {
             capacity_bytes: new_capacity,
@@ -364,12 +480,19 @@ impl Controller for ControllerService {
         let req = request.into_inner();
 
         // Parse snapshot ID
-        let _snapshot_id = uuid::Uuid::parse_str(&req.snapshot_id)
+        let snapshot_id = uuid::Uuid::parse_str(&req.snapshot_id)
             .map_err(|e| Status::invalid_argument(format!("Invalid snapshot_id: {}", e)))?;
 
-        // We need tenant_id but don't have it in the request
-        // This is a limitation - in production we'd need snapshot metadata table
-        Err(Status::unimplemented("GetSnapshot requires tenant context"))
+        let layer = self
+            .snapshot_manager
+            .filter(None, Some(snapshot_id))
+            .await
+            .map_err(|e| Status::internal(e.to_string()))?
+            .pop()
+            .ok_or_else(|| Status::not_found("Snapshot not found"))?;
+        Ok(Response::new(crate::csi::proto::GetSnapshotResponse {
+            snapshot: Some(Self::to_snapshot(layer)),
+        }))
     }
 }
 

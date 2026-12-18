@@ -231,6 +231,7 @@ mod tests {
             tenant_id,
             tenant_name: "test".to_string(),
             root_inode_id: 1,
+            quota_bytes: None,
             created_at: now,
             updated_at: now,
         };

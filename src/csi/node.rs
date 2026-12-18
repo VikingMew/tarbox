@@ -47,6 +47,12 @@ impl Node for NodeService {
         request: Request<NodeStageVolumeRequest>,
     ) -> Result<Response<NodeStageVolumeResponse>, Status> {
         let req = request.into_inner();
+        if req.volume_id.is_empty()
+            || req.staging_target_path.is_empty()
+            || req.volume_capability.is_none()
+        {
+            return Err(Status::invalid_argument("Missing required volume arguments"));
+        }
 
         // Parse volume ID (tenant ID)
         let tenant_id = self
@@ -81,9 +87,12 @@ impl Node for NodeService {
         request: Request<NodeUnstageVolumeRequest>,
     ) -> Result<Response<NodeUnstageVolumeResponse>, Status> {
         let req = request.into_inner();
+        if req.volume_id.is_empty() || req.staging_target_path.is_empty() {
+            return Err(Status::invalid_argument("Missing required volume arguments"));
+        }
 
         self.mount_manager
-            .unmount(&req.volume_id)
+            .unmount_path(&req.volume_id, std::path::Path::new(&req.staging_target_path))
             .await
             .map_err(|e| Status::internal(format!("Failed to unmount volume: {}", e)))?;
 
@@ -95,33 +104,25 @@ impl Node for NodeService {
         request: Request<NodePublishVolumeRequest>,
     ) -> Result<Response<NodePublishVolumeResponse>, Status> {
         let req = request.into_inner();
+        if req.volume_id.is_empty() || req.target_path.is_empty() || req.volume_capability.is_none()
+        {
+            return Err(Status::invalid_argument("Missing required volume arguments"));
+        }
 
-        // Bind mount from staging to target
-        let staging_path = PathBuf::from(&req.staging_target_path);
-        let target_path = PathBuf::from(&req.target_path);
-
-        // Create target directory
-        tokio::fs::create_dir_all(&target_path)
+        let stage = std::path::Path::new(&req.staging_target_path);
+        let read_only = self
+            .mount_manager
+            .mounted_at(&req.volume_id, stage)
             .await
-            .map_err(|e| Status::internal(format!("Failed to create target directory: {}", e)))?;
-
-        // Bind mount
-        let read_only = req.readonly;
-        let mut mount_opts = vec!["bind".to_string()];
-        if read_only {
-            mount_opts.push("ro".to_string());
-        }
-
-        let status = std::process::Command::new("mount")
-            .arg("--bind")
-            .arg(&staging_path)
-            .arg(&target_path)
-            .status()
-            .map_err(|e| Status::internal(format!("Failed to bind mount: {}", e)))?;
-
-        if !status.success() {
-            return Err(Status::internal(format!("Mount command failed with status: {}", status)));
-        }
+            .ok_or_else(|| Status::failed_precondition("Volume not staged here"))?;
+        let tenant = self
+            .tenant_mapper
+            .parse_volume_id(&req.volume_id)
+            .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        self.mount_manager
+            .mount(&req.volume_id, tenant, req.target_path.into(), read_only || req.readonly)
+            .await
+            .map_err(|e| Status::internal(e.to_string()))?;
 
         Ok(Response::new(NodePublishVolumeResponse {}))
     }
@@ -131,19 +132,14 @@ impl Node for NodeService {
         request: Request<NodeUnpublishVolumeRequest>,
     ) -> Result<Response<NodeUnpublishVolumeResponse>, Status> {
         let req = request.into_inner();
-
-        let target_path = PathBuf::from(&req.target_path);
-
-        // Unmount bind mount
-        let status = std::process::Command::new("umount")
-            .arg(&target_path)
-            .status()
-            .map_err(|e| Status::internal(format!("Failed to unmount: {}", e)))?;
-
-        if !status.success() {
-            // If already unmounted, that's okay
-            tracing::warn!("Unmount failed, volume may already be unmounted");
+        if req.volume_id.is_empty() || req.target_path.is_empty() {
+            return Err(Status::invalid_argument("Missing required volume arguments"));
         }
+
+        self.mount_manager
+            .unmount_path(&req.volume_id, std::path::Path::new(&req.target_path))
+            .await
+            .map_err(|e| Status::internal(e.to_string()))?;
 
         Ok(Response::new(NodeUnpublishVolumeResponse {}))
     }
@@ -153,10 +149,16 @@ impl Node for NodeService {
         request: Request<NodeGetVolumeStatsRequest>,
     ) -> Result<Response<NodeGetVolumeStatsResponse>, Status> {
         let req = request.into_inner();
+        if req.volume_id.is_empty() || req.volume_path.is_empty() {
+            return Err(Status::invalid_argument("Missing required volume arguments"));
+        }
 
         // Get mount path
         let volume_path = PathBuf::from(&req.volume_path);
 
+        if self.mount_manager.mounted_at(&req.volume_id, &volume_path).await.is_none() {
+            return Err(Status::not_found("Unknown mount"));
+        }
         // Get filesystem stats using statvfs
         let stats = nix::sys::statvfs::statvfs(&volume_path)
             .map_err(|e| Status::internal(format!("Failed to get volume stats: {}", e)))?;
@@ -222,7 +224,9 @@ impl Node for NodeService {
         Ok(Response::new(NodeGetInfoResponse {
             node_id: self.node_id.clone(),
             max_volumes_per_node: 0, // No limit
-            accessible_topology: None,
+            accessible_topology: Some(crate::csi::proto::Topology {
+                segments: [("tarbox.csi.io/node".into(), self.node_id.clone())].into(),
+            }),
         }))
     }
 }

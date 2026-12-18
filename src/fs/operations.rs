@@ -209,6 +209,23 @@ impl<'a> FileSystem<'a> {
             "Writing file via COW"
         );
 
+        // Serialize quota checks through the metadata update. NOWAIT avoids
+        // exhausting the pool with writers waiting for the same tenant.
+        let mut quota_guard = self.pool.begin().await.map_err(anyhow::Error::from)?;
+        let quota=sqlx::query_scalar::<_,i64>("SELECT quota_bytes FROM tenants WHERE tenant_id=$1 AND quota_bytes IS NOT NULL FOR NO KEY UPDATE NOWAIT")
+            .bind(self.tenant_id).fetch_optional(&mut *quota_guard).await.map_err(anyhow::Error::from)?;
+        let _guard = if let Some(limit) = quota {
+            let other=sqlx::query_scalar::<_,i64>("SELECT COALESCE(SUM(size),0)::bigint FROM inodes WHERE tenant_id=$1 AND inode_type='file' AND inode_id<>$2")
+                .bind(self.tenant_id).bind(inode.inode_id).fetch_one(&mut *quota_guard).await.map_err(anyhow::Error::from)?;
+            if data.len() as i64 > limit - other {
+                return Err(FsError::Storage(anyhow::anyhow!("Tenant quota exceeded")));
+            }
+            Some(quota_guard)
+        } else {
+            drop(quota_guard);
+            None
+        };
+
         // Read old data for diff calculation
         let old_data = self.read_file_internal(inode.inode_id).await.ok();
         // Treat empty data as None (file just created)
@@ -316,6 +333,30 @@ impl<'a> FileSystem<'a> {
 
         debug!(path = %path, size = data.len(), "Read from data_blocks");
         Ok(data)
+    }
+
+    /// Move a regular file to an unused path, retaining its inode and contents.
+    pub async fn rename_file(&self, from: &str, to: &str) -> FsResult<()> {
+        let inode = self.resolve_path(from).await?;
+        if inode.inode_type != InodeType::File {
+            return Err(FsError::IsDirectory(from.into()));
+        }
+        let (parent, name) = split_path(to)?;
+        let dest = self.resolve_path(&parent).await?;
+        if dest.inode_type != InodeType::Dir {
+            return Err(FsError::NotDirectory(parent));
+        }
+        let mut tx = self.pool.begin().await.map_err(anyhow::Error::from)?;
+        sqlx::query("UPDATE inodes SET parent_id=$3,name=$4,ctime=now() WHERE tenant_id=$1 AND inode_id=$2 AND parent_id=$5 AND name=$6 RETURNING inode_id")
+            .bind(self.tenant_id).bind(inode.inode_id).bind(dest.inode_id).bind(name).bind(inode.parent_id).bind(inode.name)
+            .fetch_one(&mut *tx).await.map_err(|e|match &e{
+                sqlx::Error::Database(db) if db.is_unique_violation()=>FsError::AlreadyExists(to.into()),
+                _=>FsError::Storage(e.into())
+            })?;
+        sqlx::query("UPDATE layer_entries SET path=$4 WHERE tenant_id=$1 AND layer_id=$2 AND inode_id=$3 AND path=$5")
+            .bind(self.tenant_id).bind(self.current_layer_id).bind(inode.inode_id).bind(to).bind(from).execute(&mut *tx).await.map_err(anyhow::Error::from)?;
+        tx.commit().await.map_err(anyhow::Error::from)?;
+        Ok(())
     }
 
     pub async fn delete_file(&self, path: &str) -> FsResult<()> {

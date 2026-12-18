@@ -85,6 +85,15 @@ impl InodeMap {
         inode
     }
 
+    fn parent_inode(&mut self, path: &str) -> u64 {
+        let parent = path
+            .rsplit_once('/')
+            .map(|(parent, _)| parent)
+            .filter(|p| !p.is_empty())
+            .unwrap_or("/");
+        self.get_or_create(parent)
+    }
+
     /// Get path by inode
     fn get_path(&self, inode: u64) -> Option<&str> {
         self.inode_to_path.get(&inode).map(|s| s.as_str())
@@ -511,7 +520,11 @@ impl Filesystem for FuseAdapter {
                 // Add . and ..
                 let mut all_entries = vec![
                     (ino, FuseFileType::Directory, "."),
-                    (ino, FuseFileType::Directory, ".."), // TODO: get parent inode
+                    (
+                        self.inode_map.write().unwrap().parent_inode(&path),
+                        FuseFileType::Directory,
+                        "..",
+                    ),
                 ];
 
                 // Add actual entries
@@ -603,6 +616,39 @@ impl Filesystem for FuseAdapter {
             Err(e) => {
                 reply.error(Self::error_to_errno(e));
             }
+        }
+    }
+
+    fn rename(
+        &mut self,
+        _req: &Request,
+        parent: u64,
+        name: &OsStr,
+        newparent: u64,
+        newname: &OsStr,
+        flags: u32,
+        reply: ReplyEmpty,
+    ) {
+        if flags != 0 {
+            reply.error(libc::EOPNOTSUPP);
+            return;
+        }
+        let child = |ino, name: &OsStr| -> Result<String, i32> {
+            let base = self.get_path(ino)?;
+            Ok(format!("{}/{}", base.trim_end_matches('/'), name.to_str().ok_or(libc::EINVAL)?))
+        };
+        let result = child(parent, name).and_then(|from| {
+            let to = child(newparent, newname)?;
+            self.block_on(self.backend.rename_file(&from, &to)).map_err(Self::error_to_errno)?;
+            let mut map = self.inode_map.write().unwrap();
+            if let Some(ino) = map.path_to_inode.remove(&from) {
+                map.insert(ino, to);
+            }
+            Ok(())
+        });
+        match result {
+            Ok(()) => reply.ok(),
+            Err(code) => reply.error(code),
         }
     }
 
@@ -698,6 +744,15 @@ impl Filesystem for FuseAdapter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn readdir_parent_is_stable() {
+        let mut map = InodeMap::new();
+        assert_eq!(map.parent_inode("/"), 1);
+        assert_eq!(map.parent_inode("/a"), 1);
+        let a = map.get_or_create("/a");
+        assert_eq!(map.parent_inode("/a/b"), a);
+    }
 
     #[test]
     fn test_inode_map_new() {

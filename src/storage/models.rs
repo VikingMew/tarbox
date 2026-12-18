@@ -9,6 +9,7 @@ pub struct Tenant {
     pub tenant_id: TenantId,
     pub tenant_name: String,
     pub root_inode_id: InodeId,
+    pub quota_bytes: Option<i64>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }

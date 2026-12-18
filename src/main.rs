@@ -408,11 +408,7 @@ async fn handle_csi_command(
         }
         "node" => {
             println!("Starting in Node mode...");
-            // For node mode, we need a placeholder tenant for mount manager
-            // In real K8s, each volume will have its own tenant
-            let placeholder_tenant = Uuid::new_v4();
-            let fs = Arc::new(FileSystem::new(pool_ref, placeholder_tenant).await?);
-            let mount_manager = Arc::new(MountManager::new(fs));
+            let mount_manager = Arc::new(MountManager::new(tenant_ops.clone()));
 
             let node = NodeService::with_node_id(tenant_mapper.clone(), mount_manager, node_id);
 
@@ -426,9 +422,7 @@ async fn handle_csi_command(
                 tenant_ops.clone(),
             );
 
-            let placeholder_tenant = Uuid::new_v4();
-            let fs = Arc::new(FileSystem::new(pool_ref, placeholder_tenant).await?);
-            let mount_manager = Arc::new(MountManager::new(fs));
+            let mount_manager = Arc::new(MountManager::new(tenant_ops.clone()));
             let node = NodeService::with_node_id(tenant_mapper.clone(), mount_manager, node_id);
 
             CsiServer::serve_all(identity, controller, node, endpoint).await?;

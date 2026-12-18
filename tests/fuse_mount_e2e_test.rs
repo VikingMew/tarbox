@@ -480,7 +480,7 @@ async fn test_fuse_large_file() -> Result<()> {
 }
 
 #[tokio::test]
-#[ignore] // Requires FUSE permissions; rename not yet implemented (ENOSYS)
+#[ignore] // Requires FUSE permissions
 async fn test_fuse_rename() -> Result<()> {
     let pool = setup_test_db().await?;
     let tenant_ops = TenantOperations::new(pool.pool());

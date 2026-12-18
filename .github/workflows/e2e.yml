@@ -108,7 +108,7 @@ jobs:
           sqlx migrate run
 
       - name: Verify experimental mount chains
-        run: cargo test --features experimental-composition --test composition_e2e
+        run: cargo test --features experimental-composition --test composition_e2e --test csi_wasi_e2e
         env:
           DATABASE_URL: postgres://postgres:postgres@localhost:5432/tarbox
 
@@ -146,7 +146,7 @@ jobs:
           DATABASE_URL: postgres://postgres:postgres@localhost:5432/tarbox
 
       - name: Run FUSE mount E2E tests
-        run: sudo -E DATABASE_URL="postgres://postgres:postgres@localhost:5432/tarbox" $(which cargo) test --test fuse_mount_e2e_test --verbose -- --ignored --test-threads=1 --skip test_fuse_rename
+        run: cargo test --test fuse_mount_e2e_test --verbose -- --ignored --test-threads=1
         env:
           DATABASE_URL: postgres://postgres:postgres@localhost:5432/tarbox
 
@@ -172,16 +172,8 @@ jobs:
           CSI_PID=$!
           sleep 5
 
-          # Run csi-sanity (skip mount tests that need kubelet)
-          csi-sanity \
-            --csi.endpoint=/tmp/csi-test.sock \
-            --csi.testvolumeparameters='csi.storage.k8s.io/pvc/namespace=default,csi.storage.k8s.io/pvc/name=sanity-test' \
-            --ginkgo.skip="NodePublishVolume.*should work|NodeUnpublishVolume.*should work|NodeStageVolume.*should work|NodeUnstageVolume.*should work|should be idempotent" \
-            --ginkgo.v
-
-          # Cleanup
-          kill $CSI_PID 2>/dev/null || true
-          rm -f /tmp/csi-test.sock
+          trap 'kill "$CSI_PID" 2>/dev/null; rm -f /tmp/csi-test.sock' EXIT
+          csi-sanity --csi.endpoint=/tmp/csi-test.sock --ginkgo.v
         env:
           DATABASE_URL: postgres://postgres:postgres@localhost:5432/tarbox
 
