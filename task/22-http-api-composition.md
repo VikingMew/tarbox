@@ -1,5 +1,7 @@
 # Task 22: HTTP API - 文件系统组合 (HTTP API for Composition)
 
+> 已完成。下文保留设计示例，实际接口与验收步骤见[文件系统组合指南](../docs/composition.md)。
+
 ## 概述
 
 实现 spec/06 中定义的文件系统组合相关 HTTP API，包括挂载管理、snapshot、发布等功能。使用 Axum 框架，所有接口返回 JSON。
@@ -455,15 +457,15 @@ src/api/
 
 ## 完成标准
 
-- [ ] 所有 API 端点实现
-- [ ] 请求/响应 DTO 实现
-- [ ] 错误处理完整
-- [ ] 15+ 单元测试通过
-- [ ] 30+ 集成测试通过
-- [ ] cargo fmt 通过
-- [ ] cargo clippy 通过
-- [ ] 测试覆盖率 > 80%
-- [ ] API 文档更新
+- [x] 所有 API 端点实现
+- [x] 请求/响应 DTO 实现
+- [x] 错误处理完整
+- [x] 15+ 单元测试通过
+- [x] 30+ 集成测试通过
+- [x] cargo fmt 通过
+- [x] cargo clippy 通过
+- [x] 测试覆盖率 > 80%
+- [x] API 文档更新
 
 ## 预计工作量
 

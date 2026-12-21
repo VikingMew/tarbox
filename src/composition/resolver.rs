@@ -71,7 +71,7 @@ impl PathResolver for DefaultPathResolver {
         &self,
         existing: &[MountEntry],
         new_path: &Path,
-        is_file: bool,
+        _is_file: bool,
     ) -> Result<()> {
         for entry in existing {
             // Check exact conflict
@@ -82,25 +82,23 @@ impl PathResolver for DefaultPathResolver {
                 ));
             }
 
-            // Check nesting (only for directory mounts)
-            if !is_file && !entry.is_file {
-                // Check if new path is nested under existing
-                if new_path.starts_with(&entry.virtual_path) {
-                    return Err(anyhow!(
-                        "MountPathConflict: path '{}' is nested under existing mount '{}'",
-                        new_path.display(),
-                        entry.virtual_path.display()
-                    ));
-                }
+            // Single-file mounts cannot shadow a subtree either.
+            // Check if new path is nested under existing
+            if new_path.starts_with(&entry.virtual_path) {
+                return Err(anyhow!(
+                    "MountPathConflict: path '{}' is nested under existing mount '{}'",
+                    new_path.display(),
+                    entry.virtual_path.display()
+                ));
+            }
 
-                // Check if existing path is nested under new
-                if entry.virtual_path.starts_with(new_path) {
-                    return Err(anyhow!(
-                        "MountPathConflict: existing mount '{}' is nested under new path '{}'",
-                        entry.virtual_path.display(),
-                        new_path.display()
-                    ));
-                }
+            // Check if existing path is nested under new
+            if entry.virtual_path.starts_with(new_path) {
+                return Err(anyhow!(
+                    "MountPathConflict: existing mount '{}' is nested under new path '{}'",
+                    entry.virtual_path.display(),
+                    new_path.display()
+                ));
             }
         }
 
@@ -220,8 +218,8 @@ impl Default for DefaultPathResolver {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Timestamp;
     use crate::storage::models::mount_entry::{MountMode, MountSource};
-    use chrono::Utc;
 
     fn create_test_mount(name: &str, path: &str, is_file: bool, source: MountSource) -> MountEntry {
         MountEntry {
@@ -235,8 +233,8 @@ mod tests {
             enabled: true,
             current_layer_id: None,
             metadata: None,
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
+            created_at: Timestamp::now(),
+            updated_at: Timestamp::now(),
         }
     }
 

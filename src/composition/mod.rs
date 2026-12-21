@@ -1,3 +1,7 @@
+pub mod catalog;
+pub mod config;
+pub(crate) mod io;
+
 pub mod layer_chain;
 pub mod publisher;
 pub mod resolver;

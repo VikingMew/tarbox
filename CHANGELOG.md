@@ -7,11 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### In Progress
+## [0.2.0] - 2026-12-21
 
-- Database layer (MVP) implementation
-- Filesystem core (MVP) implementation
-- CLI tool (MVP) implementation
+### Added
+
+- Enable filesystem composition, mount snapshots, copy-on-write views and cross-tenant publications.
+- Add Axum file and tenant administration APIs, upstream identity support and audit streaming.
+- Add transactional file audit events, configurable sampling, CLI exports and sealed audit archives.
+- Add controlled records, recovery verification and PostgreSQL deployment examples using pgAudit and pgBackRest.
+
+### Changed
+
+- Use time for Rust and SQLx timestamps. Preserve RFC 3339 API timestamps.
+- Add Moka caches and benchmarks for text lookups and audit throughput.
+
+### Fixed
+
+- Correct CSI snapshot deletion, sizes and quota enforcement, FUSE parent entries and WASI offset writes.
+
+### Upgrade
+
+Back up PostgreSQL before running `tarbox init`. Review [record gateway migration](docs/records.md) before upgrading experimental record services. Personal record tokens stop working. [Mount configuration replacement](docs/composition.md) deletes omitted mounts and their private history.
 
 ## [0.1.0] - 2024-01-15
 
@@ -96,15 +112,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - [ ] Audit query commands
 - [ ] Output formatting (JSON, table, plain text)
 
-## [0.2.0] - Planned
-
-### Planned Features
-
-- FUSE interface with path routing
-- Native mount support
-- Basic caching layer
-- Integration tests
-
 ## [0.3.0] - Planned
 
 ### Planned Features
@@ -150,7 +157,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## Version History Summary
 
 - **0.1.0** - Project setup and architecture design ✅
-- **0.2.0** - MVP: Core functionality (database, filesystem, CLI)
+- **0.2.0** - Filesystem composition, audit, REST APIs and controlled records
 - **0.3.0** - Layered filesystem
 - **0.4.0** - Audit system
 - **0.5.0** - Text optimization
@@ -178,5 +185,6 @@ When adding entries:
 - Group changes by type (Added, Changed, Deprecated, Removed, Fixed, Security)
 - Keep entries concise but descriptive
 
-[Unreleased]: https://github.com/vikingmew/tarbox/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/vikingmew/tarbox/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/vikingmew/tarbox/compare/v0.1.1...v0.2.0
 [0.1.0]: https://github.com/vikingmew/tarbox/releases/tag/v0.1.0

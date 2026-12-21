@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use crate::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use uuid::Uuid;
@@ -70,8 +70,8 @@ pub struct MountEntry {
     pub enabled: bool,
     pub current_layer_id: Option<Uuid>,
     pub metadata: Option<serde_json::Value>,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
 }
 
 /// Input for creating a mount entry
@@ -86,7 +86,7 @@ pub struct CreateMountEntry {
 }
 
 /// Input for updating a mount entry
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct UpdateMountEntry {
     pub mode: Option<MountMode>,
     pub enabled: Option<bool>,

@@ -80,7 +80,7 @@ mod update_inode_tests {
     fn test_update_inode_input_partial_updates() {
         use tarbox::storage::models::UpdateInodeInput;
 
-        let now = chrono::Utc::now();
+        let now = tarbox::Timestamp::now();
 
         // 测试各种更新组合
         let updates = vec![

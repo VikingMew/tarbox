@@ -1,5 +1,7 @@
 # Task 21: 挂载点级别 Layer 链 (Mount-Level Layer Chains)
 
+> 已完成。下文保留设计示例，实际接口与验收步骤见[文件系统组合指南](../docs/composition.md)。
+
 ## 概述
 
 实现挂载点级别的独立 Layer 链，每个 WorkingLayer 类型的挂载点有自己的 layer 历史，支持细粒度的 snapshot 和发布。
@@ -325,16 +327,16 @@ migrations/
 
 ## 完成标准
 
-- [ ] 数据库 migration 文件创建并可执行
-- [ ] Layer 数据结构更新（添加 mount_entry_id, is_working）
-- [ ] LayerRepository 更新（新增挂载点相关方法）
-- [ ] LayerChainManager 实现
-- [ ] FileSystem 集成更新
-- [ ] 20+ 单元测试通过
-- [ ] 20+ 集成测试通过
-- [ ] cargo fmt 通过
-- [ ] cargo clippy 通过
-- [ ] 测试覆盖率 > 80%
+- [x] 数据库 migration 文件创建并可执行
+- [x] Layer 数据结构更新（添加 mount_entry_id, is_working）
+- [x] LayerRepository 更新（新增挂载点相关方法）
+- [x] LayerChainManager 实现
+- [x] FileSystem 集成更新
+- [x] 20+ 单元测试通过
+- [x] 20+ 集成测试通过
+- [x] cargo fmt 通过
+- [x] cargo clippy 通过
+- [x] 测试覆盖率 > 80%
 
 ## 预计工作量
 

@@ -1,6 +1,6 @@
+use crate::Timestamp;
 use anyhow::Result;
 use async_trait::async_trait;
-use chrono::Utc;
 use sqlx::PgPool;
 
 use crate::types::{InodeId, TenantId};
@@ -18,6 +18,7 @@ impl<'a> InodeOperations<'a> {
     }
 
     pub async fn create(&self, input: CreateInodeInput) -> Result<Inode> {
+        let mut tx = self.pool.begin().await?;
         let inode = sqlx::query_as::<_, Inode>(
             r#"
             INSERT INTO inodes (tenant_id, parent_id, name, inode_type, mode, uid, gid, size)
@@ -33,8 +34,10 @@ impl<'a> InodeOperations<'a> {
         .bind(input.mode)
         .bind(input.uid)
         .bind(input.gid)
-        .fetch_one(self.pool)
+        .fetch_one(&mut *tx)
         .await?;
+        crate::audit::inode(&mut tx, inode.tenant_id, inode.inode_id).await?;
+        tx.commit().await?;
 
         tracing::debug!(
             tenant_id = %inode.tenant_id,
@@ -93,7 +96,7 @@ impl<'a> InodeOperations<'a> {
         inode_id: InodeId,
         input: UpdateInodeInput,
     ) -> Result<Inode> {
-        let now = Utc::now();
+        let now = Timestamp::now();
 
         let mut query = String::from("UPDATE inodes SET ");
         let mut updates = Vec::new();
@@ -163,7 +166,10 @@ impl<'a> InodeOperations<'a> {
             q = q.bind(now);
         }
 
-        let inode = q.fetch_one(self.pool).await?;
+        let mut tx = self.pool.begin().await?;
+        let inode = q.fetch_one(&mut *tx).await?;
+        crate::audit::inode(&mut tx, tenant_id, inode_id).await?;
+        tx.commit().await?;
 
         tracing::debug!(
             tenant_id = %tenant_id,
@@ -175,14 +181,19 @@ impl<'a> InodeOperations<'a> {
     }
 
     pub async fn delete(&self, tenant_id: TenantId, inode_id: InodeId) -> Result<bool> {
+        let mut tx = self.pool.begin().await?;
         let result = sqlx::query("DELETE FROM inodes WHERE tenant_id = $1 AND inode_id = $2")
             .bind(tenant_id)
             .bind(inode_id)
-            .execute(self.pool)
+            .execute(&mut *tx)
             .await?;
 
         let deleted = result.rows_affected() > 0;
 
+        if deleted {
+            crate::audit::inode(&mut tx, tenant_id, inode_id).await?;
+        }
+        tx.commit().await?;
         if deleted {
             tracing::debug!(tenant_id = %tenant_id, inode_id = inode_id, "Deleted inode");
         }

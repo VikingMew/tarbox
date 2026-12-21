@@ -1,5 +1,7 @@
 # Task 23: CLI 组合命令 (CLI Composition Commands)
 
+> 已完成。下文保留设计示例，实际接口与验收步骤见[文件系统组合指南](../docs/composition.md)。
+
 ## 概述
 
 实现 spec/06 中定义的文件系统组合相关 CLI 命令，包括 mount 管理、snapshot、publish 等。CLI 使用 TOML 配置文件，与 HTTP API 的 JSON 格式区分。
@@ -539,15 +541,15 @@ src/cli/
 
 ## 完成标准
 
-- [ ] 所有 CLI 命令实现
-- [ ] TOML 配置文件解析
-- [ ] 输出格式化（表格/JSON/TOML）
-- [ ] 20+ 单元测试通过
-- [ ] 25+ 集成测试通过
-- [ ] cargo fmt 通过
-- [ ] cargo clippy 通过
-- [ ] 测试覆盖率 > 80%
-- [ ] 帮助文档完整
+- [x] 所有 CLI 命令实现
+- [x] TOML 配置文件解析
+- [x] 输出格式化（表格/JSON/TOML）
+- [x] 20+ 单元测试通过
+- [x] 25+ 集成测试通过
+- [x] cargo fmt 通过
+- [x] cargo clippy 通过
+- [x] 测试覆盖率 > 80%
+- [x] 帮助文档完整
 
 ## 预计工作量
 

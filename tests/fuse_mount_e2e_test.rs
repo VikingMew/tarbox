@@ -178,6 +178,19 @@ async fn test_fuse_write_and_read() -> Result<()> {
     .await?;
 
     assert_eq!(buffer, test_data);
+    let (uid, gid, pid, actor): (i32, i32, i32, String) = sqlx::query_as(
+        "SELECT uid,gid,pid,metadata->>'actor' FROM audit_logs
+         WHERE tenant_id=$1 AND operation='write' AND path='/data.txt' AND success
+         ORDER BY log_id DESC LIMIT 1",
+    )
+    .bind(tenant.tenant_id)
+    .fetch_one(pool.pool())
+    .await?;
+    use std::os::unix::fs::MetadataExt;
+    let owner = fs::metadata(tempfile::tempdir()?.path())?;
+    assert_eq!(actor, "fuse");
+    assert!(pid > 0);
+    assert_eq!((uid as u32, gid as u32), (owner.uid(), owner.gid()));
 
     drop(session);
     do_unmount(mount_path).await?;
@@ -584,4 +597,45 @@ async fn test_fuse_rmdir() -> Result<()> {
     do_unmount(mount_path).await?;
     tenant_ops.delete(tenant.tenant_id).await?;
     Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires a Linux FUSE device"]
+async fn test_fuse_composed_tenant() -> Result<()> {
+    use tarbox::composition::config::MountConfig;
+    let db = setup_test_db().await?;
+    let ops = TenantOperations::new(db.pool());
+    let t = ops
+        .create(CreateTenantInput { tenant_name: uuid::Uuid::new_v4().to_string() })
+        .await?
+        .tenant_id;
+    let config: MountConfig = serde_json::from_value(serde_json::json!({"mounts":[
+ {"path":"/workspace","source":"working_layer","mode":"rw"},
+ {"path":"/memory","source":"working_layer","mode":"rw"},
+ {"path":"/config","source":"working_layer","file":true,"mode":"ro"}]}))?;
+    config.apply(db.pool(), t, true).await?;
+    let dir = TempDir::new()?;
+    let path = dir.path().to_owned();
+    let backend = Arc::new(TarboxBackend::new(Arc::new(db.pool().clone()), t).await?);
+    let session = mount(backend, &path, MountOptions::default())?;
+    let p = path.clone();
+    let test = blocking(move || {
+        let file = p.join("workspace/a");
+        fs::write(&file, b"work")?;
+        assert_eq!(fs::read(&file)?, b"work");
+        assert_eq!(
+            fs::rename(&file, p.join("memory/item")).unwrap_err().raw_os_error(),
+            Some(libc::EXDEV)
+        );
+        assert_eq!(
+            fs::write(p.join("config"), b"blocked").unwrap_err().raw_os_error(),
+            Some(libc::EROFS)
+        );
+        Ok(())
+    })
+    .await;
+    drop(session);
+    do_unmount(path).await?;
+    ops.delete(t).await?;
+    test
 }

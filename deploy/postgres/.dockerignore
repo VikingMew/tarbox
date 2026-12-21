@@ -1,0 +1,5 @@
+*
+!audit.conf
+!audit.sql
+!bootstrap.sh
+!pgbackrest.conf

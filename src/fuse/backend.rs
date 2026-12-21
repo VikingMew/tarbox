@@ -1,12 +1,12 @@
 // TarboxBackend - Core filesystem implementation with layer support
 
 use super::interface::*;
+use crate::Timestamp;
 use crate::fs::error::FsError as CoreFsError;
 use crate::fs::operations::FileSystem;
 use crate::layer::{HookError, HookFileAttr, HookResult, HooksHandler, TARBOX_HOOK_PATH};
 use crate::storage::{InodeType, TenantOperations, TenantRepository};
 use crate::types::{InodeId, TenantId};
-use chrono::Utc;
 use sqlx::PgPool;
 use std::sync::Arc;
 use tracing::debug;
@@ -14,6 +14,9 @@ use tracing::debug;
 /// Convert fs::FsError to fuse::FsError with proper error mapping
 fn map_fs_error(e: CoreFsError) -> FsError {
     match e {
+        CoreFsError::ReadOnly => FsError::ReadOnly,
+        CoreFsError::CrossDevice => FsError::CrossDevice,
+        CoreFsError::Denied => FsError::PermissionDenied("Mount access denied".into()),
         CoreFsError::PathNotFound(p) => FsError::PathNotFound(p),
         CoreFsError::AlreadyExists(p) => FsError::AlreadyExists(p),
         CoreFsError::NotDirectory(p) => FsError::NotDirectory(p),
@@ -29,6 +32,7 @@ fn map_fs_error(e: CoreFsError) -> FsError {
 }
 
 pub struct TarboxBackend {
+    audit: crate::audit::Writer,
     pool: Arc<PgPool>,
     tenant_id: TenantId,
     #[allow(dead_code)]
@@ -44,12 +48,21 @@ impl TarboxBackend {
             .map_err(|e| FsError::IoError(e.to_string()))?
             .ok_or_else(|| FsError::PathNotFound("tenant not found".to_string()))?;
 
-        Ok(Self { pool, tenant_id, root_inode_id: tenant.root_inode_id })
+        Ok(Self {
+            audit: crate::audit::AuditConfig::load()
+                .and_then(|cfg| crate::audit::Writer::with_config(&pool, cfg))
+                .map_err(|e| FsError::IoError(e.to_string()))?,
+            pool,
+            tenant_id,
+            root_inode_id: tenant.root_inode_id,
+        })
     }
 
     async fn fs(&self) -> Result<FileSystem<'_>, FsError> {
         // Create FileSystem with layer initialization
-        FileSystem::new(&self.pool, self.tenant_id).await.map_err(map_fs_error)
+        FileSystem::with_writer(&self.pool, self.tenant_id, self.audit.clone())
+            .await
+            .map_err(map_fs_error)
     }
 
     fn inode_type_to_file_type(inode_type: &InodeType) -> FileType {
@@ -92,7 +105,7 @@ impl TarboxBackend {
             0x8000_0000_0000_0000 | (hasher.finish() & 0x7FFF_FFFF_FFFF_FFFF)
         };
 
-        let now = Utc::now();
+        let now = Timestamp::now();
         FileAttr {
             inode,
             kind: if hook_attr.is_dir { FileType::Directory } else { FileType::RegularFile },
@@ -126,6 +139,22 @@ impl TarboxBackend {
 
 #[async_trait::async_trait]
 impl FilesystemInterface for TarboxBackend {
+    async fn audit_callback(
+        &self,
+        op: &str,
+        path: &str,
+        start: std::time::Instant,
+        errno: Option<i32>,
+    ) {
+        self.audit.callback(self.tenant_id, op, path, start, errno).await;
+    }
+    async fn direct_io(&self) -> bool {
+        sqlx::query_scalar("SELECT EXISTS(SELECT FROM mount_entries WHERE tenant_id=$1)")
+            .bind(self.tenant_id)
+            .fetch_one(&*self.pool)
+            .await
+            .unwrap_or(true)
+    }
     async fn read_file(&self, path: &str, offset: u64, size: u32) -> FsResult<Vec<u8>> {
         // Handle hook paths
         if Self::is_hook_path(path) {
@@ -403,8 +432,8 @@ impl FilesystemInterface for TarboxBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Timestamp;
     use crate::storage::InodeType;
-    use chrono::Utc;
 
     #[test]
     fn test_inode_type_conversion() {
@@ -415,7 +444,7 @@ mod tests {
 
     #[test]
     fn test_inode_to_attr_conversion() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let inode = crate::storage::Inode {
             inode_id: 123,
             tenant_id: uuid::Uuid::new_v4(),
@@ -447,7 +476,7 @@ mod tests {
 
     #[test]
     fn test_inode_to_attr_directory() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let inode = crate::storage::Inode {
             inode_id: 456,
             tenant_id: uuid::Uuid::new_v4(),
@@ -471,7 +500,7 @@ mod tests {
 
     #[test]
     fn test_inode_to_attr_symlink() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let inode = crate::storage::Inode {
             inode_id: 789,
             tenant_id: uuid::Uuid::new_v4(),
@@ -496,7 +525,7 @@ mod tests {
 
     #[test]
     fn test_inode_to_attr_permissions() {
-        let now = Utc::now();
+        let now = Timestamp::now();
 
         // Test different permission modes
         let modes = vec![0o644, 0o755, 0o600, 0o777, 0o000];
@@ -524,7 +553,7 @@ mod tests {
 
     #[test]
     fn test_inode_to_attr_ownership() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let inode = crate::storage::Inode {
             inode_id: 1,
             tenant_id: uuid::Uuid::new_v4(),
@@ -547,7 +576,7 @@ mod tests {
 
     #[test]
     fn test_inode_to_attr_size() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let sizes = vec![0, 1024, 1048576, u32::MAX as i64];
 
         for size in sizes {
@@ -573,9 +602,9 @@ mod tests {
 
     #[test]
     fn test_inode_to_attr_timestamps() {
-        let now = Utc::now();
-        let earlier = now - chrono::Duration::hours(1);
-        let later = now + chrono::Duration::hours(1);
+        let now = Timestamp::now();
+        let earlier = now - time::Duration::hours(1);
+        let later = now + time::Duration::hours(1);
 
         let inode = crate::storage::Inode {
             inode_id: 1,
@@ -600,7 +629,7 @@ mod tests {
 
     #[test]
     fn test_inode_to_attr_nlinks() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let inode = crate::storage::Inode {
             inode_id: 1,
             tenant_id: uuid::Uuid::new_v4(),
@@ -623,7 +652,7 @@ mod tests {
 
     #[test]
     fn test_inode_to_attr_root_directory() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let inode = crate::storage::Inode {
             inode_id: 1,
             tenant_id: uuid::Uuid::new_v4(),
@@ -664,7 +693,7 @@ mod tests {
 
     #[test]
     fn test_multiple_inodes_conversion() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let tenant_id = uuid::Uuid::new_v4();
 
         let inodes = vec![

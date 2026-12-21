@@ -1,6 +1,6 @@
+use crate::Timestamp;
 use anyhow::{Result, anyhow};
 use async_trait::async_trait;
-use chrono::Utc;
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -70,6 +70,12 @@ impl PgPublishedMountRepository {
 #[async_trait]
 impl PublishedMountRepository for PgPublishedMountRepository {
     async fn publish_mount(&self, input: PublishMountInput) -> Result<PublishedMount> {
+        anyhow::ensure!(
+            !input.publish_name.trim().is_empty()
+                && input.publish_name.len() <= 255
+                && !input.publish_name.contains('/'),
+            "Invalid publication name"
+        );
         // Check if publish_name already exists
         if self.get_published_by_name(&input.publish_name).await?.is_some() {
             return Err(anyhow!(
@@ -85,20 +91,23 @@ impl PublishedMountRepository for PgPublishedMountRepository {
 
         // Get tenant_id from mount_entry
         let mount: (Uuid,) =
-            sqlx::query_as("SELECT tenant_id FROM mount_entries WHERE mount_entry_id = $1")
+            sqlx::query_as("SELECT tenant_id FROM mount_entries WHERE mount_entry_id = $1 AND enabled AND source_type='working_layer' AND current_layer_id IS NOT NULL")
                 .bind(input.mount_entry_id)
                 .fetch_optional(&self.pool)
                 .await?
                 .ok_or_else(|| anyhow!("Mount entry not found"))?;
 
         let publish_id = Uuid::new_v4();
-        let now = Utc::now();
+        let now = Timestamp::now();
 
         let (target_type, layer_id) = match &input.target {
             PublishTarget::Layer(id) => ("layer", Some(*id)),
             PublishTarget::WorkingLayer => ("working_layer", None),
         };
 
+        if let Some(id) = layer_id {
+            anyhow::ensure!(sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT FROM layers WHERE layer_id=$1 AND mount_entry_id=$2 AND NOT is_working)").bind(id).bind(input.mount_entry_id).fetch_one(&self.pool).await?,"Invalid snapshot layer");
+        }
         let (scope_str, allowed_tenants) = match &input.scope {
             PublishScope::Public => ("public", None),
             PublishScope::AllowList { tenants } => ("allow_list", Some(tenants.as_slice())),
@@ -220,7 +229,7 @@ impl PublishedMountRepository for PgPublishedMountRepository {
         publish_id: Uuid,
         input: UpdatePublishInput,
     ) -> Result<PublishedMount> {
-        let now = Utc::now();
+        let now = Timestamp::now();
 
         let mut updates = Vec::new();
         let mut bind_count = 1;

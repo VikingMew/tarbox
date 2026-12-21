@@ -1,0 +1,4 @@
+# Separate records operator. Private shell file exports DATABASE_URL and TENANT_ID.
+PATH=/usr/local/bin:/usr/bin:/bin
+* * * * * . /etc/tarbox/anchor.env && flock -n /var/lib/tarbox/anchor.lock tarbox anchor --tenant-id "$TENANT_ID" --store /mnt/archive --witness /mnt/witness --batch-size 128
+15 3 * * * . /etc/tarbox/scrub.env && flock -n /var/lib/tarbox/scrub.lock /usr/local/bin/record-scrub.sh "$GATEWAY_ORIGIN" /etc/tarbox/reviewer.token

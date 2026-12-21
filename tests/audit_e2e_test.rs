@@ -1,5 +1,5 @@
 use anyhow::Result;
-use chrono::Utc;
+use tarbox::Timestamp;
 use tarbox::config::DatabaseConfig;
 use tarbox::storage::{
     AuditLogOperations, AuditLogRepository, CreateAuditLogInput, CreateTenantInput, DatabasePool,
@@ -220,7 +220,7 @@ async fn test_audit_log_aggregate_stats() -> Result<()> {
     let (pool, tenant_id) = setup_test_db().await?;
     let audit_ops = AuditLogOperations::new(pool.pool());
 
-    let start_time = Utc::now();
+    let start_time = Timestamp::now();
 
     // Create test logs with various operations
     let inputs = vec![
@@ -285,7 +285,7 @@ async fn test_audit_log_aggregate_stats() -> Result<()> {
 
     audit_ops.batch_create(inputs).await?;
 
-    let end_time = Utc::now();
+    let end_time = Timestamp::now();
 
     // Get statistics
     let stats = audit_ops.aggregate_stats(tenant_id, start_time, end_time).await?;

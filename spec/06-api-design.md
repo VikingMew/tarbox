@@ -2,7 +2,7 @@
 
 ## 概述
 
-Tarbox 提供多层次的 API 接口，包括内部 Rust API、HTTP REST API、gRPC API 和 CLI 工具。
+本文包括规划中的接口。已交付内部 Rust API、[Axum REST](../docs/rest.md)、[文件系统组合](../docs/composition.md)和 CLI。以运行中服务的 GET /openapi.json 为准。通用文件 gRPC 尚未实现，tonic 仅用于 CSI。身份由上游提供。
 
 ## API 分层
 

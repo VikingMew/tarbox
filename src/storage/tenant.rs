@@ -19,7 +19,7 @@ pub struct TenantOperations<'a> {
 }
 
 impl<'a> TenantOperations<'a> {
-    async fn insert_tenant(
+    pub(crate) async fn insert_tenant(
         tx: &mut sqlx::PgConnection,
         input: CreateTenantInput,
     ) -> Result<Tenant> {

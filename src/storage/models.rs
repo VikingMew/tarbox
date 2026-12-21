@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use crate::Timestamp;
 use serde::{Deserialize, Serialize};
 use sqlx::FromRow;
 
@@ -10,8 +10,8 @@ pub struct Tenant {
     pub tenant_name: String,
     pub root_inode_id: InodeId,
     pub quota_bytes: Option<i64>,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -38,9 +38,9 @@ pub struct Inode {
     pub uid: i32,
     pub gid: i32,
     pub size: i64,
-    pub atime: DateTime<Utc>,
-    pub mtime: DateTime<Utc>,
-    pub ctime: DateTime<Utc>,
+    pub atime: Timestamp,
+    pub mtime: Timestamp,
+    pub ctime: Timestamp,
 }
 
 #[derive(Debug, Clone)]
@@ -60,9 +60,9 @@ pub struct UpdateInodeInput {
     pub mode: Option<i32>,
     pub uid: Option<i32>,
     pub gid: Option<i32>,
-    pub atime: Option<DateTime<Utc>>,
-    pub mtime: Option<DateTime<Utc>>,
-    pub ctime: Option<DateTime<Utc>>,
+    pub atime: Option<Timestamp>,
+    pub mtime: Option<Timestamp>,
+    pub ctime: Option<Timestamp>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
@@ -74,7 +74,7 @@ pub struct DataBlock {
     pub data: Vec<u8>,
     pub size: i32,
     pub content_hash: String,
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
 }
 
 #[derive(Debug, Clone)]
@@ -109,8 +109,8 @@ pub struct AuditLog {
     pub is_native_mount: bool,
     pub native_source_path: Option<String>,
     pub metadata: Option<serde_json::Value>,
-    pub created_at: DateTime<Utc>,
-    pub log_date: chrono::NaiveDate,
+    pub created_at: Timestamp,
+    pub log_date: time::Date,
 }
 
 #[derive(Debug, Clone)]
@@ -137,8 +137,8 @@ pub struct CreateAuditLogInput {
 #[derive(Debug, Clone)]
 pub struct QueryAuditLogsInput {
     pub tenant_id: TenantId,
-    pub start_time: Option<DateTime<Utc>>,
-    pub end_time: Option<DateTime<Utc>>,
+    pub start_time: Option<Timestamp>,
+    pub end_time: Option<Timestamp>,
     pub operation: Option<String>,
     pub uid: Option<i32>,
     pub path_pattern: Option<String>,
@@ -189,7 +189,7 @@ pub struct Layer {
     pub status: LayerStatus,
     pub is_readonly: bool,
     pub tags: Option<serde_json::Value>,
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
     pub created_by: String,
 
     // Mount-level layer chains (Task 21)
@@ -221,7 +221,7 @@ pub struct LayerEntry {
     pub change_type: ChangeType,
     pub size_delta: Option<i64>,
     pub text_changes: Option<serde_json::Value>,
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
 }
 
 #[derive(Debug, Clone)]
@@ -239,7 +239,7 @@ pub struct CreateLayerEntryInput {
 pub struct TenantCurrentLayer {
     pub tenant_id: TenantId,
     pub current_layer_id: LayerId,
-    pub updated_at: DateTime<Utc>,
+    pub updated_at: Timestamp,
 }
 
 // ============================================================================
@@ -255,8 +255,8 @@ pub struct TextBlock {
     pub byte_size: i32,
     pub encoding: String,
     pub ref_count: i32,
-    pub created_at: DateTime<Utc>,
-    pub last_accessed_at: DateTime<Utc>,
+    pub created_at: Timestamp,
+    pub last_accessed_at: Timestamp,
 }
 
 #[derive(Debug, Clone)]
@@ -274,7 +274,7 @@ pub struct TextFileMetadata {
     pub encoding: String,
     pub line_ending: String,
     pub has_trailing_newline: bool,
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
 }
 
 #[derive(Debug, Clone)]
@@ -360,7 +360,7 @@ mod tests {
 
     #[test]
     fn test_update_inode_input_with_values() {
-        let now = chrono::Utc::now();
+        let now = Timestamp::now();
         let input = UpdateInodeInput {
             size: Some(1024),
             mode: Some(0o755),
@@ -390,7 +390,5 @@ mod tests {
 // Mount Entry Models (Filesystem Composition)
 // ============================================================================
 
-#[cfg(feature = "experimental-composition")]
 pub mod mount_entry;
-#[cfg(feature = "experimental-composition")]
 pub mod published_mount;

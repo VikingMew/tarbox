@@ -1,0 +1,5 @@
+# Native database OS account. Configure the cipher pass in a protected pgBackRest config.
+PATH=/usr/local/bin:/usr/bin:/bin
+0 2 * * 0 pgbackrest --stanza=tarbox --type=full backup
+0 2 * * 1-6 pgbackrest --stanza=tarbox --type=incr backup
+30 8 * * * pgbackrest --stanza=tarbox check

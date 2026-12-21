@@ -1,15 +1,20 @@
 [package]
 name = "tarbox"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 readme = "README.md"
 license = "MPL-2.0"
 
 [dependencies]
+axum = "0.8"
+rustix = { version = "1", features = ["fs"] }
+toml = "1"
+moka = { version = "0.12", features = ["sync"] }
 anyhow = "1.0.100"
+tempfile = "3.24.0"
 async-trait = "0.1.89"
 blake3 = "1.8.3"
-chrono = { version = "0.4.43", features = ["serde"] }
+time = { version = "0.3.55", features = ["serde-human-readable","serde-well-known","macros"] }
 clap = { version = "4.5.54", features = ["derive", "env"] }
 config = "0.15.19"
 fuser = { version = "0.16.0", features = ["abi-7-31"] }
@@ -21,7 +26,7 @@ prost-types = "0.14.3"
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.149"
 similar = "2.7.0"
-sqlx = { version = "0.9", features = ["chrono", "derive", "json", "macros", "migrate", "postgres", "runtime-tokio", "uuid"], default-features = false }
+sqlx = { version = "0.9", features = ["time", "derive", "json", "macros", "migrate", "postgres", "runtime-tokio", "uuid"], default-features = false }
 thiserror = "2.0.17"
 tokio = { version = "1.49.0", features = ["full"] }
 tokio-stream = { version = "0.1.18", features = ["net"] }
@@ -30,11 +35,15 @@ tonic-prost = "0.14.2"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.22", features = ["env-filter", "json"] }
 uuid = { version = "1.19.0", features = ["serde", "v4"] }
+sha2 = "0.11"
+base64 = "0.22"
+serde_json_canonicalizer = "0.3"
 
 [dev-dependencies]
+criterion = "0.8"
+tower = { version = "0.5", features = ["util"] }
 mockall = "0.14.0"
 serial_test = "3.3.1"
-tempfile = "3.24.0"
 
 [build-dependencies]
 tonic-prost-build = "0.14.2"
@@ -43,3 +52,11 @@ tonic-prost-build = "0.14.2"
 experimental-composition = []
 mockall = ["dep:mockall"]
 sqlite = []  # Placeholder for future SQLite support
+
+[[bench]]
+name = "text_cache"
+harness = false
+
+[[bench]]
+name = "audit_benchmark"
+harness = false

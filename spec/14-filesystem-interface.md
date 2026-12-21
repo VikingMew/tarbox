@@ -85,7 +85,7 @@ Tarbox 需要支持多种接口：
 
 ```rust
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
+use crate::Timestamp;
 
 /// 文件系统接口抽象
 /// 
@@ -204,8 +204,8 @@ pub trait FilesystemInterface: Send + Sync {
     async fn utimens(
         &self,
         path: &str,
-        atime: Option<DateTime<Utc>>,
-        mtime: Option<DateTime<Utc>>,
+        atime: Option<Timestamp>,
+        mtime: Option<Timestamp>,
     ) -> FsResult<()>;
     
     // ==================== 链接操作（可选）====================
@@ -284,16 +284,16 @@ pub struct FileAttr {
     pub blocks: u64,
     
     /// 访问时间
-    pub atime: DateTime<Utc>,
+    pub atime: Timestamp,
     
     /// 修改时间
-    pub mtime: DateTime<Utc>,
+    pub mtime: Timestamp,
     
     /// 状态改变时间
-    pub ctime: DateTime<Utc>,
+    pub ctime: Timestamp,
     
     /// 创建时间（可选）
-    pub crtime: Option<DateTime<Utc>>,
+    pub crtime: Option<Timestamp>,
     
     /// 权限模式（UNIX 风格）
     pub mode: u32,
@@ -369,10 +369,10 @@ pub struct SetAttr {
     pub size: Option<u64>,
     
     /// 访问时间
-    pub atime: Option<DateTime<Utc>>,
+    pub atime: Option<Timestamp>,
     
     /// 修改时间
-    pub mtime: Option<DateTime<Utc>>,
+    pub mtime: Option<Timestamp>,
     
     /// 权限模式
     pub mode: Option<u32>,
@@ -543,8 +543,8 @@ impl FilesystemInterface for TarboxBackend {
     async fn utimens(
         &self,
         path: &str,
-        atime: Option<DateTime<Utc>>,
-        mtime: Option<DateTime<Utc>>,
+        atime: Option<Timestamp>,
+        mtime: Option<Timestamp>,
     ) -> FsResult<()> {
         // 实现时间戳更新逻辑
         todo!()

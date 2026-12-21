@@ -2,21 +2,15 @@
 
 ## 概述
 
-本文档定义 Tarbox 项目的依赖选择、版本管理策略和依赖使用原则。
+本文档说明依赖选择和版本管理。直接依赖见 [Cargo.toml](../Cargo.toml)，精确版本见 [Cargo.lock](../Cargo.lock)。下文后半部分的构建优化和离线配置为参考示例。
+
+优先复用已有平台、数据库能力及成熟组件，最小化自研与长期维护工作。新增服务前对照[外部组件组合与自研边界](20-component-reuse.md)评估能移除的代码、运维成本和回退方案。
 
 ## Rust 工具链
 
 ### 版本要求
 
-```toml
-[toolchain]
-channel = "1.92"
-edition = "2024"
-```
-
-**选择理由：**
-- Rust 1.92：最新稳定版，提供最佳性能和新特性
-- Edition 2024：最新版本标准，提供改进的模块系统和语法
+[rust-toolchain.toml](../rust-toolchain.toml) 选择 stable，项目采用 Rust 2024 Edition。本轮使用 Rust 1.100.1 验证。默认安装 rustfmt 和 clippy，按需安装 llvm-tools-preview 运行[覆盖率验收](../scripts/audit-coverage.sh)。
 
 ### 必需组件
 
@@ -32,7 +26,7 @@ edition = "2024"
 
 ```toml
 [dependencies]
-tokio = { version = "1.40", features = ["full"] }
+tokio = { version = "1.49.0", features = ["full"] }
 ```
 
 **用途：**
@@ -53,7 +47,7 @@ tokio = { version = "1.40", features = ["full"] }
 
 ```toml
 [dependencies]
-sqlx = { version = "0.8", features = ["runtime-tokio", "postgres", "uuid", "chrono", "json"] }
+sqlx = { version = "0.9", features = ["time", "derive", "json", "macros", "migrate", "postgres", "runtime-tokio", "uuid"], default-features = false }
 ```
 
 **用途：**
@@ -65,7 +59,7 @@ sqlx = { version = "0.8", features = ["runtime-tokio", "postgres", "uuid", "chro
 - `runtime-tokio`：使用 Tokio 运行时
 - `postgres`：PostgreSQL 驱动
 - `uuid`：UUID 类型支持
-- `chrono`：时间类型支持
+- `time` 支持 PostgreSQL 日期时间
 - `json`：JSONB 类型支持
 
 **选择理由：**
@@ -81,7 +75,7 @@ sqlx = { version = "0.8", features = ["runtime-tokio", "postgres", "uuid", "chro
 
 ```toml
 [dependencies]
-fuser = "0.14"
+fuser = { version = "0.16.0", features = ["abi-7-31"] }
 ```
 
 **用途：**
@@ -101,9 +95,9 @@ fuser = "0.14"
 
 ```toml
 [dependencies]
-serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
-toml = "0.8"
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.149"
+toml = "1"
 ```
 
 **用途：**
@@ -120,7 +114,7 @@ toml = "0.8"
 
 ```toml
 [dependencies]
-uuid = { version = "1.10", features = ["v4", "serde"] }
+uuid = { version = "1.19.0", features = ["serde", "v4"] }
 ```
 
 **用途：**
@@ -134,7 +128,7 @@ uuid = { version = "1.10", features = ["v4", "serde"] }
 
 ```toml
 [dependencies]
-chrono = { version = "0.4", features = ["serde"] }
+time = { version = "0.3.55", features = ["serde-human-readable","serde-well-known","macros"] }
 ```
 
 **用途：**
@@ -146,8 +140,8 @@ chrono = { version = "0.4", features = ["serde"] }
 
 ```toml
 [dependencies]
-tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.22", features = ["env-filter", "json"] }
 ```
 
 **用途：**
@@ -168,8 +162,8 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 
 ```toml
 [dependencies]
-anyhow = "1.0"
-thiserror = "1.0"
+anyhow = "1.0.100"
+thiserror = "2.0.17"
 ```
 
 **用途：**
@@ -187,15 +181,14 @@ thiserror = "1.0"
 
 ```toml
 [dependencies]
-axum = "0.7"
-tower = "0.4"
-tower-http = { version = "0.5", features = ["cors", "trace"] }
+axum = "0.8"
+
 ```
 
 **用途：**
 - REST API 服务
 - 中间件支持
-- CORS 和追踪
+- 认证、请求追踪与 JSON 错误响应。默认不开放跨域
 
 **选择理由：**
 - 基于 Tokio
@@ -210,15 +203,15 @@ tower-http = { version = "0.5", features = ["cors", "trace"] }
 
 ```toml
 [dependencies]
-tonic = "0.12"
-prost = "0.13"
+tonic = "0.14.2"
+prost = "0.14.3"
 
 [build-dependencies]
-tonic-build = "0.12"
+tonic-prost-build = "0.14.2"
 ```
 
 **用途：**
-- gRPC 服务实现
+- CSI 的 gRPC 服务，通用文件 gRPC 尚未实现
 - Protocol Buffers 序列化
 
 **选择理由：**
@@ -228,26 +221,13 @@ tonic-build = "0.12"
 
 ### Kubernetes CSI
 
-```toml
-[dependencies]
-k8s-openapi = { version = "0.22", features = ["v1_30"] }
-kube = { version = "0.93", features = ["client", "runtime"] }
-```
-
-**用途：**
-- Kubernetes API 交互
-- CSI 驱动实现
-
-**特性说明：**
-- `v1_30`：Kubernetes 1.30 API
-- `client`：Kubernetes 客户端
-- `runtime`：运行时支持
+由 tonic 与 prost 提供 CSI 协议。当前驱动无需 kube 或 k8s-openapi。部署与已验证能力见 [CSI 指南](../docs/csi-usage.md)。
 
 ### 文本差异算法
 
 ```toml
 [dependencies]
-similar = "2.6"
+similar = "2.7.0"
 ```
 
 **用途：**
@@ -263,8 +243,8 @@ similar = "2.6"
 
 ```toml
 [dependencies]
-sha2 = "0.10"
-blake3 = "1.5"
+sha2 = "0.11"
+blake3 = "1.8.3"
 ```
 
 **用途：**
@@ -280,20 +260,11 @@ blake3 = "1.5"
 
 ```toml
 [dependencies]
-moka = { version = "0.12", features = ["future"] }
+moka = { version = "0.12", features = ["sync"] }
 ```
 
 **用途：**
-- LRU 缓存实现
-- 异步缓存支持
-
-**特性说明：**
-- `future`：异步 API 支持
-
-**选择理由：**
-- 高性能
-- 支持异步
-- TTL 和容量淘汰
+- 同步缓存文本块、inode 和路径。数据库提交时更新租户版本，用于跨进程失效。
 
 **替代方案：**
 - lru：同步，功能简单
@@ -302,7 +273,7 @@ moka = { version = "0.12", features = ["future"] }
 
 ```toml
 [dependencies]
-config = "0.14"
+config = "0.15.19"
 ```
 
 **用途：**
@@ -313,7 +284,7 @@ config = "0.14"
 
 ```toml
 [dependencies]
-clap = { version = "4.5", features = ["derive", "env"] }
+clap = { version = "4.5.54", features = ["derive", "env"] }
 ```
 
 **用途：**
@@ -333,7 +304,7 @@ clap = { version = "4.5", features = ["derive", "env"] }
 
 ```toml
 [dependencies]
-prometheus = "0.13"
+prometheus = "0.14.0"
 ```
 
 **用途：**
@@ -344,30 +315,19 @@ prometheus = "0.13"
 
 ```toml
 [dev-dependencies]
-# 测试框架
-tokio-test = "0.4"
-
-# 模拟和测试
-mockall = "0.13"
-
-# 基准测试
-criterion = "0.5"
-
-# 测试工具
-proptest = "1.5"
+mockall = "0.14.0"
+criterion = "0.8"
+tower = { version = "0.5", features = ["util"] }
+serial_test = "3.3.1"
 ```
 
-**用途：**
-- `tokio-test`：异步测试工具
-- `mockall`：Mock 对象生成
-- `criterion`：性能基准测试
-- `proptest`：属性测试
+Criterion 用于缓存基准。审计吞吐基准使用独立数据库和自定义计时，以便同时核对持久化事件总数和延迟。
 
 ## 构建依赖
 
 ```toml
 [build-dependencies]
-tonic-build = "0.12"
+tonic-prost-build = "0.14.2"
 ```
 
 **用途：**
@@ -379,37 +339,19 @@ tonic-build = "0.12"
 
 ```toml
 [target.'cfg(target_os = "linux")'.dependencies]
-libc = "0.2"
+libc = "0.2.180"
 ```
 
 ### macOS
 
 ```toml
 [target.'cfg(target_os = "macos")'.dependencies]
-libc = "0.2"
+libc = "0.2.180"
 ```
 
 ## 可选特性
 
-```toml
-[features]
-default = ["rest-api", "grpc-api", "csi-driver"]
-
-# REST API 支持
-rest-api = ["axum", "tower", "tower-http"]
-
-# gRPC 支持
-grpc-api = ["tonic", "prost"]
-
-# Kubernetes CSI 驱动
-csi-driver = ["k8s-openapi", "kube"]
-
-# 性能分析
-profiling = ["tracing/max_level_trace"]
-
-# 开发模式（额外日志）
-dev = ["tracing/debug"]
-```
+普通 REST、CSI、组合文件系统均随默认构建启用。experimental-composition 仅作兼容保留。mockall 用于模拟测试。sqlite 是预留选项，当前后端为 PostgreSQL。
 
 ## 依赖管理原则
 
@@ -492,15 +434,7 @@ cargo audit
 
 ### 锁定策略
 
-```toml
-# 关键依赖锁定完整版本
-tokio = "=1.40.0"
-sqlx = "=0.8.0"
-
-# 工具依赖可以宽松
-clap = "4"
-serde = "1"
-```
+提交 Cargo.lock，CI 使用 cargo audit --deny warnings。依赖更新后运行 cargo test --locked 并复核上游公告。时间处理使用 time 及 SQLx 的 time 特性。公开时间字段由 [Timestamp](../src/timestamp.rs) 保持 RFC 3339 格式，受控账本序列化固定到微秒。
 
 ## 编译优化
 

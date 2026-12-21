@@ -67,6 +67,8 @@ impl From<FsError> for WasiError {
             FsError::InvalidPath(_) => WasiError::InvalidArgument,
             FsError::PathTooLong(_) => WasiError::InvalidArgument,
             FsError::FilenameTooLong(_) => WasiError::InvalidArgument,
+            FsError::Denied | FsError::ReadOnly => WasiError::PermissionDenied,
+            FsError::CrossDevice => WasiError::NotSupported,
             FsError::Storage(_) => WasiError::IoError("Storage error".to_string()),
         }
     }

@@ -3,8 +3,8 @@
 // Defines the unified interface that all filesystem adapters (FUSE, CSI, WASI)
 // implement. This allows 90% code reuse across different interfaces.
 
+use crate::Timestamp;
 use anyhow::Result;
-use chrono::{DateTime, Utc};
 
 /// Result type for filesystem operations
 pub type FsResult<T> = Result<T, FsError>;
@@ -12,6 +12,10 @@ pub type FsResult<T> = Result<T, FsError>;
 /// Filesystem error types
 #[derive(Debug, thiserror::Error)]
 pub enum FsError {
+    #[error("Read-only mount")]
+    ReadOnly,
+    #[error("Cross-device rename")]
+    CrossDevice,
     #[error("Path not found: {0}")]
     PathNotFound(String),
 
@@ -44,6 +48,8 @@ impl FsError {
     /// Convert to POSIX errno
     pub fn to_errno(&self) -> i32 {
         match self {
+            FsError::ReadOnly => libc::EROFS,
+            FsError::CrossDevice => libc::EXDEV,
             FsError::PathNotFound(_) => libc::ENOENT,
             FsError::AlreadyExists(_) => libc::EEXIST,
             FsError::NotDirectory(_) => libc::ENOTDIR,
@@ -72,9 +78,9 @@ pub struct FileAttr {
     pub inode: u64,
     pub kind: FileType,
     pub size: u64,
-    pub atime: DateTime<Utc>,
-    pub mtime: DateTime<Utc>,
-    pub ctime: DateTime<Utc>,
+    pub atime: Timestamp,
+    pub mtime: Timestamp,
+    pub ctime: Timestamp,
     pub mode: u32, // Permission bits
     pub uid: u32,
     pub gid: u32,
@@ -93,8 +99,8 @@ pub struct DirEntry {
 #[derive(Debug, Default)]
 pub struct SetAttr {
     pub size: Option<u64>,
-    pub atime: Option<DateTime<Utc>>,
-    pub mtime: Option<DateTime<Utc>>,
+    pub atime: Option<Timestamp>,
+    pub mtime: Option<Timestamp>,
     pub mode: Option<u32>,
     pub uid: Option<u32>,
     pub gid: Option<u32>,
@@ -107,6 +113,18 @@ pub struct SetAttr {
 /// by TarboxBackend, while adapters translate protocol-specific calls.
 #[async_trait::async_trait]
 pub trait FilesystemInterface: Send + Sync {
+    async fn audit_callback(
+        &self,
+        _op: &str,
+        _path: &str,
+        _start: std::time::Instant,
+        _errno: Option<i32>,
+    ) {
+    }
+    // A shared mount can be revoked or changed by another process.
+    async fn direct_io(&self) -> bool {
+        false
+    }
     // File operations
     async fn read_file(&self, path: &str, offset: u64, size: u32) -> FsResult<Vec<u8>>;
     async fn write_file(&self, path: &str, offset: u64, data: &[u8]) -> FsResult<u32>;
@@ -197,7 +215,7 @@ mod tests {
 
     #[test]
     fn test_file_attr_construction() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let attr = FileAttr {
             inode: 1,
             kind: FileType::RegularFile,

@@ -3,10 +3,10 @@
 // These tests verify the interaction between FilesystemInterface and TarboxBackend
 // using mocked dependencies instead of real database connections.
 
-use chrono::Utc;
 use mockall::mock;
 use mockall::predicate::*;
 use std::sync::Arc;
+use tarbox::Timestamp;
 use tarbox::fuse::{
     DirEntry, FileAttr, FileType, FilesystemInterface, FsError, FsResult, SetAttr, StatFs,
 };
@@ -34,7 +34,7 @@ mock! {
 }
 
 fn create_test_file_attr(inode: u64, _name: &str) -> FileAttr {
-    let now = Utc::now();
+    let now = Timestamp::now();
     FileAttr {
         inode,
         kind: FileType::RegularFile,
@@ -50,7 +50,7 @@ fn create_test_file_attr(inode: u64, _name: &str) -> FileAttr {
 }
 
 fn create_test_dir_attr(inode: u64, _name: &str) -> FileAttr {
-    let now = Utc::now();
+    let now = Timestamp::now();
     FileAttr {
         inode,
         kind: FileType::Directory,
@@ -525,7 +525,7 @@ async fn test_mock_empty_directory() {
 async fn test_mock_setattr_timestamps() {
     let mut mock = MockFilesystemBackend::new();
     let expected_attr = create_test_file_attr(100, "test.txt");
-    let now = Utc::now();
+    let now = Timestamp::now();
 
     let attr = SetAttr { atime: Some(now), mtime: Some(now), ..Default::default() };
 

@@ -24,13 +24,13 @@ Tarbox is a FUSE filesystem that stores everything in PostgreSQL. It's designed 
 
 - **Reliable storage** - PostgreSQL ACID guarantees
 - **Version control** - Docker-style layers and Git-like text diffs
-- **Audit logging** - Track every file operation
+- **Audit logging** - Configurable core filesystem events
 - **Multi-tenancy** - Complete data isolation per tenant
 - **Cloud-native** - Ready for Kubernetes deployment
 
 **⚠️ Alpha Stage**: Tarbox is currently in alpha. Core features are functional and tested, but the project is under active development. We welcome early adopters to test and provide feedback on real-world use cases!
 
-**Current status** — Core filesystem and layer storage are implemented. CSI, WASI and audit integration remain in development.
+Core storage, CSI snapshots and quotas, WASI offset writes and filesystem audit logging are implemented. The Axum REST interface supports files, layers and audit queries. General filesystem gRPC remains pending.
 
 **Platform Support**: Linux is fully supported. macOS support is incomplete due to `fuser` crate limitations (requires macFUSE and conditional compilation). See [Task 17](task/17-macos-fuse-support.md) for details.
 
@@ -49,11 +49,11 @@ Tarbox is a FUSE filesystem that stores everything in PostgreSQL. It's designed 
 
 ### 🚧 In Development
 
-- Kubernetes CSI uses tonic for gRPC. General REST and gRPC filesystem APIs are planned and unavailable for production.
-- Composition is experimental and disabled by default. Set DATABASE_URL to a dedicated test database and run `cargo test --features experimental-composition --test composition_e2e` to exercise stored paths and mount layer chains. FileSystem rejects tenants with enabled mounts. HTTP and CLI composition commands are pending.
-- **Audit Logging Integration**: Database schema complete, filesystem integration in progress
-- **WASI Adapter**: File descriptor-based API for WASI runtimes, crate planning complete
-- **Performance Optimization**: LRU cache implementation and query tuning
+- CSI uses tonic. The general filesystem gRPC API is pending. [Axum REST](docs/rest.md) supports file and layer operations, version diffs and live audit queries. Tenant administration runs separately.
+- [Filesystem composition](docs/composition.md) is enabled by default. Use the CLI or REST API to configure mounts, snapshot individual chains and share layers across tenants. Host paths require an explicit allowlist. Applying a configuration deletes omitted mounts and their private history.
+- Audit logging covers core operations with FUSE request identity. The separate [record service](docs/records.md) implements hash chaining and [archive verification](docs/record-archive.md). The [self-managed PostgreSQL deployment](deploy/postgres/README.md) uses pgAudit, pgBackRest and cron. See the [ALCOA++ design and limits](spec/19-alcoa-compliance.md).
+- WASI supports seek, overwrite and append in the main crate.
+- Moka caches immutable text blocks, inode metadata and paths. PostgreSQL generations invalidate stale paths and metadata across processes. Run `cargo bench --bench text_cache` to measure lookups.
 - **macOS Support**: FUSE adapter for macFUSE
 
 ---
@@ -65,7 +65,7 @@ Tarbox is a FUSE filesystem that stores everything in PostgreSQL. It's designed 
 - PostgreSQL 16+
 - FUSE3 (Linux: `libfuse3-dev`)
 - Protocol Buffers Compiler (Linux: `protobuf-compiler`)
-- Rust 1.100+ (only for native build)
+- Rust 1.100+ for native builds
 
 ### Option 1: Docker Compose (Recommended)
 
@@ -112,11 +112,18 @@ export DATABASE_URL=postgres://postgres:postgres@localhost:5432/tarbox
 ./target/release/tarbox tenant create myagent
 ```
 
+### HTTP service
+
+Run `tarbox init`, set the secret `TARBOX_API_TOKEN`, then run `tarbox --tenant myagent serve`. The token grants file writes and audit access. Set `TARBOX_AUDIT_LEVEL=full` for write hashes and text diff counts. Logs survive tenant deletion. See [routes and retention](docs/rest.md).
+
+Database-backed file mutations commit their enabled success audit in the same transaction. Set TARBOX_AUDIT_CONFIG to load [path and tenant rules](config/audit.toml). See [audit operations and verification](docs/audit.md) for queue behavior, retention and Host limitations.
+
 ### Basic Usage
 
 ```bash
 # CLI file operations
 tarbox --tenant myagent mkdir /workspace
+tarbox --tenant myagent touch /workspace/config.txt
 tarbox --tenant myagent write /workspace/config.txt "key=value"
 tarbox --tenant myagent cat /workspace/config.txt
 tarbox --tenant myagent ls /workspace
@@ -276,9 +283,9 @@ Designed for high performance with:
 - **Connection pooling** with configurable limits
 - **Content addressing** for deduplication
 - **Async I/O** with tokio runtime
-- **LRU caching** for metadata and blocks (planned)
+- Path and inode lookups check the tenant generation before using cached metadata.
 
-Benchmarks coming soon.
+Run `cargo bench --bench text_cache` for Criterion hit and miss measurements.
 
 ---
 

@@ -2,22 +2,9 @@
 
 ## 实现状态
 
-**✅ 已实现** (Task 06, 2026-01-19)
+Task 06 和 Task 11 已实现。下文保留原设计及目标，当前接口、默认值和运维步骤见[审计指南](../docs/audit.md)与[验收记录](../task/11-audit-system.md)。
 
-核心数据库表和操作已完成：
-- ✅ audit_logs表（按log_date分区）
-- ✅ 分区管理函数（create_audit_log_partition, cleanup_old_audit_partitions）
-- ✅ AuditLogRepository trait（4个方法）
-- ✅ AuditLogOperations实现（动态查询构建、聚合统计）
-- ✅ 29个集成测试（含5个audit测试）
-- ⚠️ 异步批量写入功能待实现（计划在实际使用时添加）
-
-**代码位置**:
-- 迁移: `migrations/20260118000002_create_audit_logs.sql`
-- 模型: `src/storage/models.rs` (AuditLog, CreateAuditLogInput, QueryAuditLogsInput, AuditStats)
-- Trait: `src/storage/traits.rs` (AuditLogRepository)
-- 实现: `src/storage/audit.rs` (AuditLogOperations)
-- 测试: `tests/audit_integration_test.rs`
+数据库文件变更在事务内写入成功审计。读取、失败和 FUSE 回调使用有界异步队列，满载时背压，采样只作用于成功的读取类事件。按租户及路径配置。使用 PostgreSQL 通知与 SSE 支持多进程订阅。保留期操作由 archive_audit_months 封存符合条件的完整分区，已移除旧清理函数。受控记录的授权、证据链与归档独立管理。
 
 ## 概述
 

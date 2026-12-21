@@ -4,15 +4,13 @@
 //! Binary files use block-level COW, text files use line-level diff.
 
 use anyhow::Result;
-use similar::{ChangeTag, TextDiff};
-use sqlx::PgPool;
-use tracing::{debug, info};
+#[cfg(test)]
+use similar::ChangeTag;
+use similar::TextDiff;
+use sqlx::{PgConnection, PgPool};
 
 use crate::layer::detection::{FileTypeDetector, FileTypeInfo, LineEnding, TextEncoding};
-use crate::storage::{
-    BlockOperations, ChangeType, CreateBlockInput, CreateTextBlockInput, CreateTextMetadataInput,
-    TextBlockOperations, TextBlockRepository,
-};
+use crate::storage::{ChangeType, TextBlock, TextBlockOperations, TextFileMetadata, TextLineMap};
 use crate::types::{InodeId, LayerId, TenantId};
 
 /// Result of a COW operation.
@@ -44,7 +42,8 @@ impl TextChanges {
             "lines_added": self.lines_added,
             "lines_deleted": self.lines_deleted,
             "lines_modified": self.lines_modified,
-            "total_lines": self.total_lines
+            "is_text_file":true,"old_line_count":self.total_lines-self.lines_added+self.lines_deleted,
+            "new_line_count":self.total_lines,"total_lines": self.total_lines
         })
     }
 }
@@ -73,100 +72,90 @@ impl<'a> CowHandler<'a> {
         data: &[u8],
         old_data: Option<&[u8]>,
     ) -> Result<CowResult> {
-        let file_type = self.detector.detect(data);
-        let is_new = old_data.is_none();
-        let old_size = old_data.map(|d| d.len()).unwrap_or(0);
-
-        info!(
-            inode_id = inode_id,
-            new_size = data.len(),
-            old_size = old_size,
-            file_type = ?file_type,
-            layer_id = %self.current_layer_id,
-            "COW write_file"
-        );
-
-        match file_type {
-            FileTypeInfo::Text { encoding, line_ending, line_count } => {
-                debug!(
-                    encoding = %encoding,
-                    line_ending = %line_ending,
-                    line_count = line_count,
-                    "Writing as text file"
-                );
-                self.write_text_file(inode_id, data, old_data, encoding, line_ending, line_count)
-                    .await
-            }
-            FileTypeInfo::Binary => {
-                debug!("Writing as binary file");
-                self.write_binary_file(inode_id, data, is_new, old_size).await
-            }
-        }
+        let mut tx = self.pool.begin().await?;
+        let result = self.write_in(&mut tx, inode_id, data, old_data).await?;
+        tx.commit().await?;
+        Ok(result)
     }
 
-    // Line mappings cascade on metadata deletion. Stale metadata otherwise
-    // hides binary blocks after a sparse write to a text file.
-    async fn clear_text_metadata(&self, inode_id: InodeId) -> Result<()> {
+    pub(crate) async fn write_in(
+        &self,
+        conn: &mut PgConnection,
+        inode_id: InodeId,
+        data: &[u8],
+        old_data: Option<&[u8]>,
+    ) -> Result<CowResult> {
+        sqlx::query("SELECT 1 FROM inodes WHERE tenant_id=$1 AND inode_id=$2 FOR UPDATE")
+            .bind(self.tenant_id)
+            .bind(inode_id)
+            .fetch_one(&mut *conn)
+            .await?;
         sqlx::query(
             "DELETE FROM text_file_metadata WHERE tenant_id=$1 AND inode_id=$2 AND layer_id=$3",
         )
         .bind(self.tenant_id)
         .bind(inode_id)
         .bind(self.current_layer_id)
-        .execute(self.pool)
+        .execute(&mut *conn)
         .await?;
-        Ok(())
+        sqlx::query("DELETE FROM data_blocks WHERE tenant_id=$1 AND inode_id=$2")
+            .bind(self.tenant_id)
+            .bind(inode_id)
+            .execute(&mut *conn)
+            .await?;
+        match self.detector.detect(data) {
+            FileTypeInfo::Text { encoding, line_ending, .. } => {
+                self.write_text_file(conn, inode_id, data, old_data, encoding, line_ending).await
+            }
+            FileTypeInfo::Binary => self.write_binary_file(conn, inode_id, data, old_data).await,
+        }
     }
 
-    /// Write a binary file using block-level COW.
     async fn write_binary_file(
         &self,
+        conn: &mut PgConnection,
         inode_id: InodeId,
         data: &[u8],
-        is_new: bool,
-        old_size: usize,
+        old_data: Option<&[u8]>,
     ) -> Result<CowResult> {
-        let block_ops = BlockOperations::new(self.pool);
-
-        // Delete old blocks (they belong to this layer)
-        block_ops.delete(self.tenant_id, inode_id).await?;
-
-        // Create new blocks
-        const BLOCK_SIZE: usize = 4096;
-        let chunks: Vec<&[u8]> = data.chunks(BLOCK_SIZE).collect();
-
-        for (index, chunk) in chunks.iter().enumerate() {
-            block_ops
-                .create(CreateBlockInput {
-                    tenant_id: self.tenant_id,
-                    inode_id,
-                    block_index: index as i32,
-                    data: chunk.to_vec(),
-                })
-                .await?;
+        for (index, chunk) in data.chunks(4096).enumerate() {
+            sqlx::query(
+                "INSERT INTO data_blocks(tenant_id,inode_id,block_index,data,size,content_hash)
+                VALUES($1,$2,$3,$4,$5,$6)",
+            )
+            .bind(self.tenant_id)
+            .bind(inode_id)
+            .bind(i32::try_from(index)?)
+            .bind(chunk)
+            .bind(chunk.len() as i32)
+            .bind(crate::storage::block::compute_content_hash(chunk))
+            .execute(&mut *conn)
+            .await?;
         }
-
-        self.clear_text_metadata(inode_id).await?;
-        let size_delta = data.len() as i64 - old_size as i64;
-        let change_type = if is_new { ChangeType::Add } else { ChangeType::Modify };
-
+        let size_delta = data.len() as i64 - old_data.map_or(0, <[u8]>::len) as i64;
+        let change_type = if old_data.is_none() { ChangeType::Add } else { ChangeType::Modify };
         Ok(CowResult { change_type, size_delta, text_changes: None, is_text: false })
     }
 
-    /// Write a text file using line-level diff.
     async fn write_text_file(
         &self,
+        conn: &mut PgConnection,
         inode_id: InodeId,
         data: &[u8],
         old_data: Option<&[u8]>,
         encoding: TextEncoding,
         line_ending: LineEnding,
-        _line_count: usize,
     ) -> Result<CowResult> {
-        let text_ops = TextBlockOperations::new(self.pool);
-
-        // Convert to string
-        let new_text = String::from_utf8_lossy(data);
+        // A single line-ending field cannot describe mixed endings. Preserve
+        // exact bytes whenever splitting and joining would change the payload.
+        let separator = if line_ending == LineEnding::CrLf { "\r\n" } else { "\n" };
+        let Some(new_text) = std::str::from_utf8(data).ok().filter(|text| {
+            text.split_inclusive('\n').all(|line| {
+                !line.ends_with('\n') || line.ends_with("\r\n") == (separator == "\r\n")
+            })
+        }) else {
+            return self.write_binary_file(conn, inode_id, data, old_data).await;
+        };
         let old_text = old_data.map(|d| String::from_utf8_lossy(d).into_owned());
 
         // Split into lines (preserving line endings for accurate diff)
@@ -186,55 +175,32 @@ impl<'a> CowHandler<'a> {
                 total_lines,
             }
         } else {
-            self.calculate_line_diff(&old_lines, &new_lines)
+            Self::calculate_line_diff(&old_lines, &new_lines)
         };
 
-        self.clear_text_metadata(inode_id).await?;
+        let encoding = encoding.to_string();
+        sqlx::query("INSERT INTO text_file_metadata(tenant_id,inode_id,layer_id,total_lines,encoding,line_ending,has_trailing_newline)
+            VALUES($1,$2,$3,$4,$5,$6,$7)").bind(self.tenant_id).bind(inode_id).bind(self.current_layer_id)
+            .bind(total_lines).bind(&encoding).bind(line_ending.to_string()).bind(new_text.ends_with('\n'))
+            .execute(&mut *conn).await?;
 
-        // Create text file metadata
-        let has_trailing_newline = new_text.ends_with('\n') || new_text.ends_with("\r\n");
-        text_ops
-            .create_metadata(CreateTextMetadataInput {
-                tenant_id: self.tenant_id,
-                inode_id,
-                layer_id: self.current_layer_id,
-                total_lines,
-                encoding: encoding.to_string(),
-                line_ending: line_ending.to_string(),
-                has_trailing_newline,
-            })
-            .await?;
-
-        // Create text blocks and line mappings
-        let mut mappings = Vec::new();
-        for (line_num, line) in new_lines.iter().enumerate() {
-            // Try to find existing block with same content
-            let content_hash = compute_text_hash(line);
-            let block_id = match text_ops.get_block_by_hash(&content_hash).await? {
-                Some(existing) => {
-                    // Reuse existing block, increment ref count
-                    text_ops.increment_ref_count(existing.block_id).await?;
-                    existing.block_id
-                }
-                None => {
-                    // Create new block
-                    let block = text_ops
-                        .create_block(CreateTextBlockInput {
-                            content: line.to_string(),
-                            encoding: encoding.to_string(),
-                        })
-                        .await?;
-                    block.block_id
-                }
-            };
-
-            mappings.push((line_num as i32, block_id, 0)); // line_offset is 0 for single-line blocks
+        // Deduplicate in a deterministic lock order, including concurrent writers.
+        let unique: std::collections::BTreeSet<_> = new_lines.iter().copied().collect();
+        let mut ids = std::collections::HashMap::new();
+        for line in unique {
+            let digest = TextBlockOperations::compute_content_hash(line);
+            let id:uuid::Uuid=sqlx::query_scalar("INSERT INTO text_blocks(content_hash,content,line_count,byte_size,encoding)
+                VALUES($1,$2,$3,$4,$5) ON CONFLICT(content_hash) DO UPDATE SET last_accessed_at=clock_timestamp()
+                WHERE text_blocks.content=excluded.content AND text_blocks.byte_size=excluded.byte_size RETURNING block_id")
+                .bind(digest).bind(line).bind(line.lines().count() as i32).bind(i32::try_from(line.len())?).bind(&encoding)
+                .fetch_one(&mut *conn).await?;
+            ids.insert(line, id);
         }
-
-        // Store line mappings
-        text_ops
-            .create_line_mappings(self.tenant_id, inode_id, self.current_layer_id, mappings)
-            .await?;
+        let mappings: Vec<_> = new_lines.iter().map(|line| ids[line]).collect();
+        sqlx::query("INSERT INTO text_line_map(tenant_id,inode_id,layer_id,line_number,block_id,block_line_offset)
+            SELECT $1,$2,$3,(n-1)::int,id,0 FROM unnest($4::uuid[]) WITH ORDINALITY AS m(id,n)")
+            .bind(self.tenant_id).bind(inode_id).bind(self.current_layer_id).bind(mappings)
+            .execute(&mut *conn).await?;
 
         let size_delta = data.len() as i64 - old_data.map(|d| d.len()).unwrap_or(0) as i64;
         let change_type = if is_new { ChangeType::Add } else { ChangeType::Modify };
@@ -243,28 +209,22 @@ impl<'a> CowHandler<'a> {
     }
 
     /// Calculate line-level diff between old and new content.
-    fn calculate_line_diff(&self, old_lines: &[&str], new_lines: &[&str]) -> TextChanges {
+    pub(crate) fn calculate_line_diff(old_lines: &[&str], new_lines: &[&str]) -> TextChanges {
         let diff = TextDiff::from_slices(old_lines, new_lines);
 
-        let mut lines_added: usize = 0;
-        let mut lines_deleted: usize = 0;
-
-        for change in diff.iter_all_changes() {
-            match change.tag() {
-                ChangeTag::Delete => lines_deleted += 1,
-                ChangeTag::Insert => lines_added += 1,
-                ChangeTag::Equal => {}
+        let (mut lines_added, mut lines_deleted, mut lines_modified) = (0, 0, 0);
+        // Pair replacements only within one contiguous change, never across unchanged lines.
+        for op in diff.ops() {
+            if op.tag() == similar::DiffTag::Equal {
+                continue;
             }
+            let old = op.old_range().len() as i32;
+            let new = op.new_range().len() as i32;
+            let paired = old.min(new);
+            lines_modified += paired;
+            lines_added += new - paired;
+            lines_deleted += old - paired;
         }
-
-        // Consider consecutive delete+insert pairs as modifications
-        // This is a simplification; a more sophisticated approach would
-        // track actual line positions
-        let modifications = lines_added.min(lines_deleted);
-        let lines_modified = modifications as i32;
-        let lines_added = (lines_added - modifications) as i32;
-        let lines_deleted = (lines_deleted - modifications) as i32;
-
         TextChanges {
             lines_added,
             lines_deleted,
@@ -279,38 +239,95 @@ impl<'a> CowHandler<'a> {
         inode_id: InodeId,
         layer_id: LayerId,
     ) -> Result<Option<String>> {
-        let text_ops = TextBlockOperations::new(self.pool);
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            .execute(&mut *tx)
+            .await?;
+        self.read_text_in(&mut tx, inode_id, layer_id).await
+    }
 
-        // Get metadata
-        let metadata = match text_ops.get_metadata(self.tenant_id, inode_id, layer_id).await? {
-            Some(m) => m,
-            None => return Ok(None),
+    pub(crate) async fn read_text_in(
+        &self,
+        conn: &mut PgConnection,
+        inode_id: InodeId,
+        layer_id: LayerId,
+    ) -> Result<Option<String>> {
+        let Some(metadata) = sqlx::query_as::<_, TextFileMetadata>(
+            "SELECT * FROM text_file_metadata WHERE tenant_id=$1 AND inode_id=$2 AND layer_id=$3",
+        )
+        .bind(self.tenant_id)
+        .bind(inode_id)
+        .bind(layer_id)
+        .fetch_optional(&mut *conn)
+        .await?
+        else {
+            return Ok(None);
         };
+        let mappings=sqlx::query_as::<_,TextLineMap>("SELECT * FROM text_line_map WHERE tenant_id=$1 AND inode_id=$2 AND layer_id=$3 ORDER BY line_number")
+            .bind(self.tenant_id).bind(inode_id).bind(layer_id).fetch_all(&mut *conn).await?;
 
-        // Get line mappings
-        let mappings = text_ops.get_line_mappings(self.tenant_id, inode_id, layer_id).await?;
+        self.assemble(conn, metadata, mappings).await
+    }
 
-        // Sort by line number
-        let mut mappings = mappings;
-        mappings.sort_by_key(|m| m.line_number);
-
+    pub(crate) async fn read_sealed(
+        &self,
+        conn: &mut PgConnection,
+        inode_id: InodeId,
+        layer: LayerId,
+    ) -> Result<Option<String>> {
+        let Some(metadata)=sqlx::query_as::<_,TextFileMetadata>("SELECT (item).* FROM csi_metadata WHERE snapshot_id=$1 AND (item).tenant_id=$2 AND (item).inode_id=$3")
+            .bind(layer).bind(self.tenant_id).bind(inode_id).fetch_optional(&mut *conn).await? else{return Ok(None)};
+        let mappings=sqlx::query_as::<_,TextLineMap>("SELECT (item).* FROM csi_lines WHERE snapshot_id=$1 AND (item).tenant_id=$2 AND (item).inode_id=$3 ORDER BY (item).line_number")
+            .bind(layer).bind(self.tenant_id).bind(inode_id).fetch_all(&mut *conn).await?;
+        self.assemble(conn, metadata, mappings).await
+    }
+    async fn assemble(
+        &self,
+        conn: &mut PgConnection,
+        metadata: TextFileMetadata,
+        mappings: Vec<TextLineMap>,
+    ) -> Result<Option<String>> {
         // Reconstruct file content
         let mut lines = Vec::with_capacity(mappings.len());
-        for mapping in mappings {
-            if let Some(block) = text_ops.get_block(mapping.block_id).await? {
-                lines.push(block.content);
-            }
+        anyhow::ensure!(
+            mappings.len() == metadata.total_lines as usize,
+            "Missing text line mapping"
+        );
+        for (index, mapping) in mappings.into_iter().enumerate() {
+            anyhow::ensure!(mapping.line_number as usize == index, "Unexpected line number");
+            let key = (self.tenant_id, mapping.block_id);
+            let line = match crate::cache::TEXT.get(&key) {
+                Some(line) => line,
+                None => {
+                    let block = sqlx::query_as::<_, TextBlock>(
+                        "SELECT * FROM text_blocks WHERE block_id=$1",
+                    )
+                    .bind(mapping.block_id)
+                    .fetch_one(&mut *conn)
+                    .await?;
+                    anyhow::ensure!(
+                        TextBlockOperations::compute_content_hash(&block.content)
+                            == block.content_hash
+                            && block.content.len() == block.byte_size as usize,
+                        "Corrupt text block"
+                    );
+                    let line = std::sync::Arc::<str>::from(block.content);
+                    crate::cache::TEXT.insert(key, line.clone());
+                    line
+                }
+            };
+            lines.push(line);
         }
 
         // Join with appropriate line ending
         let line_ending = match metadata.line_ending.as_str() {
-            "crlf" => "\r\n",
-            "cr" => "\r",
+            "CRLF" => "\r\n",
+            "CR" => "\r",
             _ => "\n",
         };
 
         let mut result = lines.join(line_ending);
-        if metadata.has_trailing_newline && !result.is_empty() {
+        if metadata.has_trailing_newline {
             result.push_str(line_ending);
         }
 
@@ -319,30 +336,17 @@ impl<'a> CowHandler<'a> {
 
     /// Delete text file data from a layer.
     pub async fn delete_text_file(&self, inode_id: InodeId, layer_id: LayerId) -> Result<()> {
-        let text_ops = TextBlockOperations::new(self.pool);
-
-        // Get line mappings to decrement ref counts
-        let mappings = text_ops.get_line_mappings(self.tenant_id, inode_id, layer_id).await?;
-
-        for mapping in mappings {
-            text_ops.decrement_ref_count(mapping.block_id).await?;
-        }
-
-        // Note: The actual deletion of line mappings and metadata would be handled
-        // by the layer deletion process
-
+        // Cascading line deletion invokes the refcount trigger exactly once.
+        sqlx::query(
+            "DELETE FROM text_file_metadata WHERE tenant_id=$1 AND inode_id=$2 AND layer_id=$3",
+        )
+        .bind(self.tenant_id)
+        .bind(inode_id)
+        .bind(layer_id)
+        .execute(self.pool)
+        .await?;
         Ok(())
     }
-}
-
-/// Compute a hash for text content.
-fn compute_text_hash(content: &str) -> String {
-    use std::collections::hash_map::DefaultHasher;
-    use std::hash::{Hash, Hasher};
-
-    let mut hasher = DefaultHasher::new();
-    content.hash(&mut hasher);
-    format!("{:016x}", hasher.finish())
 }
 
 /// Generate a diff between two text contents.
@@ -480,9 +484,9 @@ mod tests {
 
     #[test]
     fn test_compute_text_hash() {
-        let hash1 = compute_text_hash("hello");
-        let hash2 = compute_text_hash("hello");
-        let hash3 = compute_text_hash("world");
+        let hash1 = TextBlockOperations::compute_content_hash("hello");
+        let hash2 = TextBlockOperations::compute_content_hash("hello");
+        let hash3 = TextBlockOperations::compute_content_hash("world");
 
         assert_eq!(hash1, hash2);
         assert_ne!(hash1, hash3);
@@ -490,16 +494,16 @@ mod tests {
 
     #[test]
     fn test_compute_text_hash_empty() {
-        let hash = compute_text_hash("");
+        let hash = TextBlockOperations::compute_content_hash("");
         assert!(!hash.is_empty());
-        assert_eq!(hash.len(), 16); // 16 hex chars
+        assert_eq!(hash.len(), 64);
     }
 
     #[test]
     fn test_compute_text_hash_unicode() {
-        let hash1 = compute_text_hash("你好世界");
-        let hash2 = compute_text_hash("你好世界");
-        let hash3 = compute_text_hash("こんにちは");
+        let hash1 = TextBlockOperations::compute_content_hash("你好世界");
+        let hash2 = TextBlockOperations::compute_content_hash("你好世界");
+        let hash3 = TextBlockOperations::compute_content_hash("こんにちは");
 
         assert_eq!(hash1, hash2);
         assert_ne!(hash1, hash3);
@@ -507,9 +511,9 @@ mod tests {
 
     #[test]
     fn test_compute_text_hash_whitespace_sensitive() {
-        let hash1 = compute_text_hash("hello");
-        let hash2 = compute_text_hash("hello ");
-        let hash3 = compute_text_hash(" hello");
+        let hash1 = TextBlockOperations::compute_content_hash("hello");
+        let hash2 = TextBlockOperations::compute_content_hash("hello ");
+        let hash3 = TextBlockOperations::compute_content_hash(" hello");
 
         assert_ne!(hash1, hash2);
         assert_ne!(hash1, hash3);
@@ -518,9 +522,9 @@ mod tests {
 
     #[test]
     fn test_compute_text_hash_newline_sensitive() {
-        let hash1 = compute_text_hash("hello\n");
-        let hash2 = compute_text_hash("hello");
-        let hash3 = compute_text_hash("hello\r\n");
+        let hash1 = TextBlockOperations::compute_content_hash("hello\n");
+        let hash2 = TextBlockOperations::compute_content_hash("hello");
+        let hash3 = TextBlockOperations::compute_content_hash("hello\r\n");
 
         assert_ne!(hash1, hash2);
         assert_ne!(hash1, hash3);

@@ -1,5 +1,7 @@
 # Task 20: Layer 发布机制 (Layer Publishing)
 
+> 已完成。下文保留设计示例，实际接口与验收步骤见[文件系统组合指南](../docs/composition.md)。
+
 ## 概述
 
 实现 Layer 发布功能，允许 Tenant 将自己的 Layer 发布给其他 Tenant 只读访问。支持发布特定 snapshot 或 working layer（实时跟随）。
@@ -326,16 +328,16 @@ migrations/
 
 ## 完成标准
 
-- [ ] 数据库 migration 文件创建并可执行
-- [ ] PublishedMount 相关数据结构实现
-- [ ] PublishedMountRepository trait 和实现
-- [ ] LayerPublisher 服务实现
-- [ ] PathResolver 集成访问控制
-- [ ] 25+ 单元测试通过
-- [ ] 20+ 集成测试通过
-- [ ] cargo fmt 通过
-- [ ] cargo clippy 通过
-- [ ] 测试覆盖率 > 80%
+- [x] 数据库 migration 文件创建并可执行
+- [x] PublishedMount 相关数据结构实现
+- [x] PublishedMountRepository trait 和实现
+- [x] LayerPublisher 服务实现
+- [x] PathResolver 集成访问控制
+- [x] 25+ 单元测试通过
+- [x] 20+ 集成测试通过
+- [x] cargo fmt 通过
+- [x] cargo clippy 通过
+- [x] 测试覆盖率 > 80%
 
 ## 预计工作量
 

@@ -656,7 +656,7 @@ impl TestData {
         Tenant {
             tenant_id: Uuid::new_v4(),
             name: "test_tenant".to_string(),
-            created_at: chrono::Utc::now(),
+            created_at: tarbox::Timestamp::now(),
         }
     }
     
@@ -671,9 +671,9 @@ impl TestData {
             gid: 1000,
             size: 0,
             parent_id: None,
-            created_at: chrono::Utc::now(),
-            modified_at: chrono::Utc::now(),
-            accessed_at: chrono::Utc::now(),
+            created_at: tarbox::Timestamp::now(),
+            modified_at: tarbox::Timestamp::now(),
+            accessed_at: tarbox::Timestamp::now(),
         }
     }
     

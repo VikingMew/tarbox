@@ -18,25 +18,25 @@ Phase 2: 核心功能 (已完成)      █████████████�
 ├─ Task 06: 数据库层高级         ✅ 完成
 └─ Task 08: 分层文件系统         ✅ 完成
 
-Phase 3: 高级功能 (进行中)      ████████░░░░░░░░░░░░ 40%
-├─ Task 09: 文本文件优化         📅 待开始
+Phase 3: 高级功能 (核心完成，生产性能待现场验证)
+├─ Task 09: 文本文件优化         ✅ 核心完成
 ├─ Task 10: Layer/COW 集成      ✅ 完成
-├─ Task 11: 审计系统            📅 待开始
-└─ Task 12: 缓存优化            📅 待开始
+├─ Task 11: 审计系统            ✅ 已完成
+└─ Task 12: 缓存优化            ✅ 核心完成
 
 Phase 4: 云原生（进行中）
-├─ Task 13: Kubernetes CSI      🚧 进行中
-├─ Task 14: REST API            📅 待开始
+├─ Task 13: Kubernetes CSI      ✅ 核心完成，已验证支持的能力
+├─ Task 14: REST API            ✅ 已完成
 ├─ Task 15: gRPC API            📅 待开始
 ├─ Task 16: WASI 支持           ✅ 完成 (84% 覆盖率)
 └─ Task 17: macOS FUSE 支持     🚫 阻塞 (需要 macOS 环境)
 
-Phase 5: 文件系统组合（实验功能 experimental-composition，默认关闭）
-├─ Task 19: 挂载条目基础设施     🚧 进行中
-├─ Task 20: Layer 发布机制      🚧 进行中
-├─ Task 21: 挂载点级别 Layer 链  🚧 进行中
-├─ Task 22: HTTP API 组合功能   📅 待开始 (spec/06)
-└─ Task 23: CLI 组合命令        📅 待开始 (spec/06)
+Phase 5: 文件系统组合（默认启用）
+├─ Task 19: 挂载条目基础设施     ✅ 已完成
+├─ Task 20: Layer 发布机制      ✅ 已完成
+├─ Task 21: 挂载点级别 Layer 链  ✅ 已完成
+├─ Task 22: HTTP API 组合功能   ✅ 已完成
+└─ Task 23: CLI 组合命令        ✅ 已完成
 ```
 
 ## 任务列表
@@ -90,7 +90,7 @@ Phase 5: 文件系统组合（实验功能 experimental-composition，默认关�
 
 #### Task 04: CLI 工具 (MVP) ✅
 - **状态**: 完成
-- **文件**: [04-cli-tool.md](04-cli-tool.md)
+- **文件**: [04-cli-tool-mvp.md](04-cli-tool-mvp.md)
 - **内容**:
   - 租户管理命令
   - 文件系统操作命令
@@ -108,7 +108,7 @@ Phase 5: 文件系统组合（实验功能 experimental-composition，默认关�
 ### 📅 Phase 2: 核心功能增强
 
 #### Task 05: FUSE 接口
-- **状态**: 部分完成 (50%)
+- **状态**: Linux 核心功能完成
 - **文件**: [05-fuse-interface.md](05-fuse-interface.md)
 - **优先级**: P0 (高优先级)
 - **依赖**: Task 02 ✅, Task 03 ✅
@@ -116,14 +116,13 @@ Phase 5: 文件系统组合（实验功能 experimental-composition，默认关�
   - ✅ FilesystemInterface 抽象层 (spec/14)
   - ✅ TarboxBackend 实现
   - ✅ 单元测试 (77个) 和集成测试 (30个)
-  - ⏳ FuseAdapter 实现 (待完成)
-  - ⏳ FUSE mount/unmount (待完成)
-- **预计剩余工作量**: 1-2 周
+  - ✅ FuseAdapter 实现
+  - ✅ FUSE mount/unmount 与真实挂载测试
 - **关联 Spec**: **spec/14-filesystem-interface.md** (核心), spec/02-fuse-interface.md
 - **⭐ 重要**: 90%代码可被CSI/WASI复用
 
 #### Task 06: 数据库层高级功能
-- **状态**: 计划中
+- **状态**: 核心完成
 - **文件**: [06-database-layer-advanced.md](06-database-layer-advanced.md)
 - **优先级**: P1
 - **依赖**: Task 02 ✅, Task 05
@@ -137,7 +136,7 @@ Phase 5: 文件系统组合（实验功能 experimental-composition，默认关�
 - **关联 Spec**: **spec/16-advanced-storage.md** (核心), spec/03, spec/04, spec/10, spec/07
 
 #### Task 08: 分层文件系统
-- **状态**: 计划中
+- **状态**: 核心完成
 - **文件**: [08-layered-filesystem.md](08-layered-filesystem.md)
 - **优先级**: P1
 - **依赖**: Task 05, Task 07
@@ -154,7 +153,7 @@ Phase 5: 文件系统组合（实验功能 experimental-composition，默认关�
 ### 🚀 Phase 3: 高级功能
 
 #### Task 09: 文本文件优化
-- **状态**: 计划中
+- **状态**: 核心完成
 - **优先级**: P2
 - **依赖**: Task 08
 - **内容**:
@@ -180,7 +179,7 @@ Phase 5: 文件系统组合（实验功能 experimental-composition，默认关�
 - **关联 Spec**: spec/04, spec/08, spec/10
 
 #### Task 11: 审计系统
-- **状态**: 计划中
+- ✅ 已完成。[文件审计](../docs/audit.md)支持事务内写入、异步队列、分租户与路径配置、FUSE 回调、分析、监控与归档。
 - **文件**: [11-audit-system.md](11-audit-system.md)
 - **优先级**: P1
 - **依赖**: Task 05 ✅, Task 06 ✅, Task 08 ✅
@@ -197,11 +196,11 @@ Phase 5: 文件系统组合（实验功能 experimental-composition，默认关�
 - **关联 Spec**: **spec/03-audit-system.md** (核心)
 
 #### Task 12: 缓存优化
-- **状态**: 计划中
+- 已接入 Moka 文本块、inode、路径缓存及 Criterion 基准。数据库触发器随事务更新租户版本号，跨进程失效。
 - **优先级**: P2
 - **依赖**: Task 05
 - **内容**:
-  - Inode 缓存 (LRU)
+  - Inode 缓存 (Moka)
   - Block 缓存
   - 路径缓存
   - 缓存失效策略
@@ -213,7 +212,7 @@ Phase 5: 文件系统组合（实验功能 experimental-composition，默认关�
 ### ☸️ Phase 4: 云原生集成
 
 #### Task 13: Kubernetes CSI 驱动
-- **状态** 进行中，tonic 已实现 CSI 服务，尚需完整一致性验证
+- 核心完成。已验证快照大小、删除、配额和租户隔离。2026-12-19 本地 csi-sanity 通过 63 项，失败 0 项。未支持的 Controller Publish/Unpublish、GroupController 和 NodeExpandVolume 共跳过 20 项，套件内 ListVolumes 动态分页用例 1 项待定。
 - **优先级**: P2
 - **依赖**: Task 05 (FilesystemInterface), Task 08
 - **内容**:
@@ -226,10 +225,10 @@ Phase 5: 文件系统组合（实验功能 experimental-composition，默认关�
 - **预计工作量**: 3-4 周 (减少1周，得益于代码复用)
 - **关联 Spec**: **spec/14-filesystem-interface.md** (核心), spec/05-kubernetes-csi.md
 
-通用 REST/gRPC 文件接口尚未实现，不能用于生产。tonic 用于 CSI。已移除未使用的直接依赖，包括 axum、tower-http、kube、k8s-openapi、moka 和 criterion。
+tonic 用于 CSI。通用 gRPC 尚未实现。
 
 #### Task 14: REST API
-- **状态**: 计划中
+- ✅ 已完成。[单租户 REST 服务](../docs/rest.md) 已支持文件操作、检查点与切换、历史差异、层合并与审计查询。租户管理使用独立服务。
 - **优先级**: P2
 - **依赖**: Task 05
 - **内容**:
@@ -286,10 +285,10 @@ Phase 5: 文件系统组合（实验功能 experimental-composition，默认关�
 
 ### 🔗 Phase 5: 文件系统组合 (Filesystem Composition)
 
-> 基于 spec/18 和 spec/06 的文件系统组合功能，支持多源挂载、Layer 发布、跨租户共享。
+> 已纳入默认构建。参阅[配置、运行边界与验证](../docs/composition.md)。
 
 #### Task 19: 挂载条目基础设施
-- **状态** 实验中，迁移和仓储已实现，FileSystem 组合读写待接入
+- **状态** ✅ 已完成
 - **文件**: [19-mount-entries-foundation.md](19-mount-entries-foundation.md)
 - **优先级**: P1
 - **依赖**: Task 02, Task 06, Task 08
@@ -308,7 +307,7 @@ Phase 5: 文件系统组合（实验功能 experimental-composition，默认关�
   - 45+ 测试
 
 #### Task 20: Layer 发布机制
-- **状态** 实验中，已实现发布解析和访问检查
+- **状态** ✅ 已完成
 - **文件**: [20-layer-publishing.md](20-layer-publishing.md)
 - **优先级**: P1
 - **依赖**: Task 19, Task 08
@@ -327,7 +326,7 @@ Phase 5: 文件系统组合（实验功能 experimental-composition，默认关�
   - 45+ 测试
 
 #### Task 21: 挂载点级别 Layer 链
-- **状态** 实验中，已实现挂载点层链及快照轮换
+- **状态** ✅ 已完成
 - **文件**: [21-mount-level-layer-chains.md](21-mount-level-layer-chains.md)
 - **优先级**: P1
 - **依赖**: Task 19, Task 20, Task 08
@@ -346,7 +345,7 @@ Phase 5: 文件系统组合（实验功能 experimental-composition，默认关�
   - 40+ 测试
 
 #### Task 22: HTTP API 组合功能
-- **状态**: 计划中
+- **状态** ✅ 已完成
 - **文件**: [22-http-api-composition.md](22-http-api-composition.md)
 - **优先级**: P1
 - **依赖**: Task 19, Task 20, Task 21, Task 14
@@ -365,7 +364,7 @@ Phase 5: 文件系统组合（实验功能 experimental-composition，默认关�
   - 45+ 测试
 
 #### Task 23: CLI 组合命令
-- **状态**: 计划中
+- **状态** ✅ 已完成
 - **文件**: [23-cli-composition-commands.md](23-cli-composition-commands.md)
 - **优先级**: P1
 - **依赖**: Task 19, Task 20, Task 21, Task 22
@@ -445,17 +444,17 @@ graph TD
     style T08 fill:#90EE90
     style T09 fill:#E6E6FA
     style T10 fill:#90EE90
-    style T11 fill:#E6E6FA
+    style T11 fill:#90EE90
     style T12 fill:#E6E6FA
     style T13 fill:#FFB6C1
-    style T14 fill:#FFB6C1
+    style T14 fill:#90EE90
     style T15 fill:#FFB6C1
     style T16 fill:#90EE90
-    style T19 fill:#87CEEB
-    style T20 fill:#87CEEB
-    style T21 fill:#87CEEB
-    style T22 fill:#87CEEB
-    style T23 fill:#87CEEB
+    style T19 fill:#90EE90
+    style T20 fill:#90EE90
+    style T21 fill:#90EE90
+    style T22 fill:#90EE90
+    style T23 fill:#90EE90
 ```
 
 ## 开发原则
@@ -498,18 +497,18 @@ cargo test
 
 - **M3** (进行中): 高级功能 - Task 09, 11-12
   - 文本文件优化
-  - 审计系统 ⏳ 下一步
+  - 审计系统与受控记录的独立验证
   - 缓存优化
   - 性能调优
   - 生产环境就绪
 
 - **M4** (进行中): 云原生 - Task 13-16
   - Kubernetes CSI 驱动
-  - REST/gRPC API 服务
+  - Axum REST 服务，通用 gRPC 待实现
   - WASI 支持
   - 云原生部署
 
-- **M5** (实验中): 文件系统组合 - Task 19-23
+- **M5** ✅ 文件系统组合 - Task 19-23
   - 多源挂载 (Host/Layer/Published/WorkingLayer)
   - Layer 发布与访问控制
   - 挂载点级别 Layer 链

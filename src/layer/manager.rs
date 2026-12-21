@@ -38,6 +38,12 @@ pub enum LayerManagerError {
     Storage(#[from] anyhow::Error),
 }
 
+impl From<sqlx::Error> for LayerManagerError {
+    fn from(e: sqlx::Error) -> Self {
+        Self::Storage(e.into())
+    }
+}
+
 /// Result type for layer manager operations.
 pub type LayerManagerResult<T> = Result<T, LayerManagerError>;
 
@@ -128,55 +134,70 @@ impl<'a> LayerManager<'a> {
         description: Option<&str>,
         confirm_delete_future: bool,
     ) -> LayerManagerResult<Layer> {
-        let ops = self.layer_ops();
-
-        // Get current layer
-        let current_layer_id = ops
-            .get_current_layer(self.tenant_id)
-            .await?
-            .ok_or(LayerManagerError::NoCurrentLayer)?;
-
-        let _current_layer = ops
-            .get(self.tenant_id, current_layer_id)
-            .await?
-            .ok_or(LayerManagerError::LayerNotFound(current_layer_id))?;
-
-        // Check if we're at a historical layer (have future layers)
-        let future_layers = self.get_future_layers(current_layer_id).await?;
+        let t = self.tenant_id;
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SELECT 1 FROM tenants WHERE tenant_id=$1 FOR NO KEY UPDATE")
+            .bind(t)
+            .fetch_one(&mut *tx)
+            .await?;
+        let (id,readonly):(LayerId,bool)=sqlx::query_as("SELECT l.layer_id,l.is_readonly FROM tenant_current_layer c JOIN layers l
+            ON l.tenant_id=c.tenant_id AND l.layer_id=c.current_layer_id WHERE c.tenant_id=$1 AND l.mount_entry_id IS NULL
+            AND l.snapshot_bytes IS NULL AND l.created_by<>'squash' FOR UPDATE OF c,l")
+            .bind(t).fetch_optional(&mut *tx).await?.ok_or(LayerManagerError::NoCurrentLayer)?;
+        let future_layers=sqlx::query_as::<_,Layer>("WITH RECURSIVE children AS (
+            SELECT l.*,1 depth FROM layers l WHERE tenant_id=$1 AND parent_layer_id=$2 AND snapshot_bytes IS NULL AND mount_entry_id IS NULL
+            UNION ALL SELECT l.*,c.depth+1 FROM layers l JOIN children c ON l.parent_layer_id=c.layer_id
+            WHERE l.tenant_id=$1 AND l.snapshot_bytes IS NULL AND l.mount_entry_id IS NULL)
+            SELECT * FROM children ORDER BY depth").bind(t).bind(id).fetch_all(&mut *tx).await?;
         if !future_layers.is_empty() && !confirm_delete_future {
             return Err(LayerManagerError::HistoricalLayerNeedsConfirmation {
-                current_layer: current_layer_id,
+                current_layer: id,
                 future_layers,
             });
         }
-
-        // Delete future layers if confirmed
-        if !future_layers.is_empty() && confirm_delete_future {
-            for layer in future_layers.iter().rev() {
-                ops.delete(self.tenant_id, layer.layer_id).await?;
-            }
+        for layer in future_layers.iter().rev() {
+            sqlx::query("DELETE FROM layers WHERE tenant_id=$1 AND layer_id=$2")
+                .bind(t)
+                .bind(layer.layer_id)
+                .execute(&mut *tx)
+                .await?;
         }
-
-        // Mark current layer as readonly
-        self.set_layer_readonly(current_layer_id, true).await?;
-
-        // Create new layer
-        let new_layer = ops
-            .create(CreateLayerInput {
-                tenant_id: self.tenant_id,
-                parent_layer_id: Some(current_layer_id),
-                layer_name: name.to_string(),
-                description: description.map(String::from),
+        if !readonly {
+            sqlx::query("SELECT seal_layer($1,$2)").bind(t).bind(id).execute(&mut *tx).await?;
+            sqlx::query("UPDATE layers SET is_readonly=true WHERE tenant_id=$1 AND layer_id=$2")
+                .bind(t)
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        let new_layer = LayerOperations::insert_layer(
+            &mut *tx,
+            CreateLayerInput {
+                tenant_id: t,
+                parent_layer_id: Some(id),
+                layer_name: name.to_owned(),
+                description: description.map(str::to_owned),
                 tags: None,
-                created_by: "user".to_string(),
+                created_by: "user".into(),
                 mount_entry_id: None,
                 is_working: false,
-            })
+            },
+        )
+        .await?;
+        sqlx::query("UPDATE tenant_current_layer SET current_layer_id=$2 WHERE tenant_id=$1")
+            .bind(t)
+            .bind(new_layer.layer_id)
+            .execute(&mut *tx)
             .await?;
-
-        // Set new layer as current
-        ops.set_current_layer(self.tenant_id, new_layer.layer_id).await?;
-
+        sqlx::query("SELECT inherit_layer($1,$2,$3,$4)")
+            .bind(t)
+            .bind(id)
+            .bind(new_layer.layer_id)
+            .bind(readonly)
+            .execute(&mut *tx)
+            .await?;
+        crate::audit::layer(&mut tx, self.tenant_id, new_layer.layer_id).await?;
+        tx.commit().await?;
         Ok(new_layer)
     }
 
@@ -212,37 +233,10 @@ impl<'a> LayerManager<'a> {
     /// Get layers that are "future" relative to the given layer.
     /// These are layers that have the given layer as an ancestor.
     pub async fn get_future_layers(&self, layer_id: LayerId) -> LayerManagerResult<Vec<Layer>> {
-        let all_layers = self.list_layers().await?;
-        let mut future_layers = Vec::new();
-
-        for layer in all_layers {
-            if layer.layer_id == layer_id {
-                continue;
-            }
-
-            // Check if this layer has layer_id as an ancestor
-            if layer.parent_layer_id.is_some() {
-                let chain = self.get_layer_chain(layer.layer_id).await?;
-                if chain.iter().any(|l| l.layer_id == layer_id) {
-                    future_layers.push(layer);
-                }
-            }
-        }
-
-        // Sort by depth (direct children first)
-        future_layers.sort_by(|a, b| {
-            let a_depth = self.count_depth_from(a.layer_id, layer_id);
-            let b_depth = self.count_depth_from(b.layer_id, layer_id);
-            a_depth.cmp(&b_depth)
-        });
-
-        Ok(future_layers)
-    }
-
-    /// Helper to count depth from one layer to another.
-    fn count_depth_from(&self, _from: LayerId, _to: LayerId) -> usize {
-        // This is a simplified version; in practice we'd cache this
-        0 // Placeholder
+        Ok(sqlx::query_as::<_,Layer>("WITH RECURSIVE children AS (
+            SELECT l.*,1 depth FROM layers l WHERE tenant_id=$1 AND parent_layer_id=$2
+            UNION ALL SELECT l.*,c.depth+1 FROM layers l JOIN children c ON l.parent_layer_id=c.layer_id WHERE l.tenant_id=$1)
+            SELECT * FROM children ORDER BY depth").bind(self.tenant_id).bind(layer_id).fetch_all(self.pool).await?)
     }
 
     /// Delete a layer.
@@ -286,31 +280,6 @@ impl<'a> LayerManager<'a> {
     /// Get a specific layer by ID.
     pub async fn get_layer(&self, layer_id: LayerId) -> LayerManagerResult<Option<Layer>> {
         Ok(self.layer_ops().get(self.tenant_id, layer_id).await?)
-    }
-
-    /// Set a layer as readonly or writable.
-    async fn set_layer_readonly(
-        &self,
-        layer_id: LayerId,
-        readonly: bool,
-    ) -> LayerManagerResult<()> {
-        // This would need to be added to LayerRepository trait
-        // For now, we'll use a direct SQL query
-        sqlx::query(
-            r#"
-            UPDATE layers
-            SET is_readonly = $3
-            WHERE tenant_id = $1 AND layer_id = $2
-            "#,
-        )
-        .bind(self.tenant_id)
-        .bind(layer_id)
-        .bind(readonly)
-        .execute(self.pool)
-        .await
-        .map_err(|e| LayerManagerError::Storage(e.into()))?;
-
-        Ok(())
     }
 
     /// Add an entry to the current layer recording a file change.
@@ -382,6 +351,82 @@ impl<'a> LayerManager<'a> {
     }
 }
 
+impl LayerManager<'_> {
+    /// Flatten consecutive sealed layers (oldest first) as a detached image.
+    pub async fn squash(
+        &self,
+        ids: &[LayerId],
+        name: &str,
+        description: Option<&str>,
+    ) -> LayerManagerResult<Layer> {
+        if ids.len() < 2 || name.trim().is_empty() || name.len() > 255 {
+            return Err(LayerManagerError::InvalidLayerChain(
+                "Need a name and at least two sealed layers".into(),
+            ));
+        }
+        let mut tx = self.pool.begin().await?;
+        let t = self.tenant_id;
+        sqlx::query("SELECT 1 FROM tenants WHERE tenant_id=$1 FOR NO KEY UPDATE")
+            .bind(t)
+            .fetch_one(&mut *tx)
+            .await?;
+        let mut prev = None;
+        for &id in ids {
+            let parent:Option<LayerId>=sqlx::query_scalar("SELECT parent_layer_id FROM layers JOIN layer_checkpoints USING(tenant_id,layer_id)
+                WHERE tenant_id=$1 AND layer_id=$2 AND is_readonly FOR SHARE")
+                .bind(t).bind(id).fetch_optional(&mut *tx).await?.ok_or(LayerManagerError::LayerNotFound(id))?;
+            if prev.is_some() && parent != prev {
+                return Err(LayerManagerError::InvalidLayerChain("Non-consecutive layers".into()));
+            }
+            prev = Some(id);
+        }
+        let src = ids[ids.len() - 1];
+        let image=sqlx::query_as::<_,Layer>("INSERT INTO layers(tenant_id,layer_name,description,created_by,is_readonly,tags,file_count,total_size)
+            SELECT $1,$2,$3,'squash',true,jsonb_build_object('sources',$4::uuid[]),count(*)::int,coalesce(sum((item).size),0)::bigint
+            FROM csi_inodes WHERE snapshot_id=$5 AND (item).tenant_id=$1 AND (item).inode_type='file' RETURNING *")
+            .bind(t).bind(name).bind(description).bind(ids).bind(src).fetch_one(&mut *tx).await?;
+        sqlx::query("INSERT INTO layer_checkpoints(layer_id,tenant_id) VALUES($1,$2)")
+            .bind(image.layer_id)
+            .bind(t)
+            .execute(&mut *tx)
+            .await?;
+        for sql in [
+            "INSERT INTO csi_inodes SELECT $1,item FROM csi_inodes WHERE snapshot_id=$2 AND (item).tenant_id=$3",
+            "INSERT INTO csi_blocks SELECT $1,item FROM csi_blocks WHERE snapshot_id=$2 AND (item).tenant_id=$3",
+            "INSERT INTO csi_metadata SELECT $1,item FROM csi_metadata WHERE snapshot_id=$2 AND (item).tenant_id=$3",
+            "INSERT INTO csi_lines SELECT $1,item,block_id FROM csi_lines WHERE snapshot_id=$2 AND (item).tenant_id=$3",
+        ] {
+            sqlx::query(sql).bind(image.layer_id).bind(src).bind(t).execute(&mut *tx).await?;
+        }
+        crate::audit::layer(&mut tx, self.tenant_id, image.layer_id).await?;
+        tx.commit().await?;
+        Ok(image)
+    }
+
+    /// Never move the active pointer or remove a writable tree via the HTTP API.
+    pub async fn delete_image(&self, id: LayerId) -> LayerManagerResult<()> {
+        let mut tx = self.pool.begin().await?;
+        let deleted = sqlx::query(
+            "DELETE FROM layers l USING layer_checkpoints k WHERE l.tenant_id=$1
+            AND l.layer_id=$2 AND k.tenant_id=$1 AND k.layer_id=l.layer_id AND l.is_readonly
+            AND NOT EXISTS(SELECT 1 FROM layers WHERE parent_layer_id=$2)
+            AND NOT EXISTS(SELECT 1 FROM tenant_current_layer WHERE current_layer_id=$2)",
+        )
+        .bind(self.tenant_id)
+        .bind(id)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        if deleted == 0 {
+            return Err(LayerManagerError::InvalidLayerChain(
+                "Image is missing, active, or still referenced".into(),
+            ));
+        }
+        crate::audit::layer(&mut tx, self.tenant_id, id).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+}
 #[cfg(test)]
 mod tests {
     // Tests would require database setup; see integration tests

@@ -1,6 +1,6 @@
+use crate::Timestamp;
 use anyhow::{Result, anyhow};
 use async_trait::async_trait;
-use chrono::Utc;
 use sqlx::PgPool;
 use std::path::Path;
 use uuid::Uuid;
@@ -20,8 +20,161 @@ impl PgMountEntryRepository {
         Self { pool }
     }
 
+    async fn insert(
+        c: &mut sqlx::PgConnection,
+        tenant_id: Uuid,
+        input: CreateMountEntry,
+        enabled: bool,
+    ) -> Result<Uuid> {
+        let mount_entry_id = Uuid::new_v4();
+        let now = Timestamp::now();
+
+        // Extract source fields
+        let (
+            source_type,
+            host_path,
+            source_mount_id,
+            source_layer_id,
+            source_subpath,
+            source_publish_name,
+        ) = match &input.source {
+            MountSource::Host { path } => {
+                ("host", Some(path.to_string_lossy().to_string()), None, None, None, None)
+            }
+            MountSource::Layer { source_mount_id, layer_id, subpath } => (
+                "layer",
+                None,
+                Some(*source_mount_id),
+                *layer_id,
+                subpath.as_ref().map(|p| p.to_string_lossy().to_string()),
+                None,
+            ),
+            MountSource::Published { publish_name, subpath } => (
+                "published",
+                None,
+                None,
+                None,
+                subpath.as_ref().map(|p| p.to_string_lossy().to_string()),
+                Some(publish_name.clone()),
+            ),
+            MountSource::WorkingLayer => ("working_layer", None, None, None, None, None),
+        };
+
+        sqlx::query(
+            r#"
+            INSERT INTO mount_entries (
+                mount_entry_id, tenant_id, name, virtual_path, is_file,
+                source_type, host_path, source_mount_id, source_layer_id,
+                source_subpath, source_publish_name, mode, enabled,
+                metadata, created_at, updated_at
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+            "#,
+        )
+        .bind(mount_entry_id)
+        .bind(tenant_id)
+        .bind(&input.name)
+        .bind(input.virtual_path.to_string_lossy().to_string())
+        .bind(input.is_file)
+        .bind(source_type)
+        .bind(host_path)
+        .bind(source_mount_id)
+        .bind(source_layer_id)
+        .bind(source_subpath)
+        .bind(source_publish_name)
+        .bind(input.mode.as_str())
+        .bind(enabled)
+        .bind(&input.metadata)
+        .bind(now)
+        .bind(now)
+        .execute(&mut *c)
+        .await?;
+
+        Ok(mount_entry_id)
+    }
+
+    /// Replace configuration atomically. Reapplying a name retains its chain
+    /// and publications. Refuse implicit replacement of an existing source.
+    pub async fn apply(
+        &self,
+        t: Uuid,
+        entries: Vec<(CreateMountEntry, bool)>,
+        replace: bool,
+    ) -> Result<Vec<MountEntry>> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SELECT 1 FROM tenants WHERE tenant_id=$1 FOR NO KEY UPDATE")
+            .bind(t)
+            .fetch_one(&mut *tx)
+            .await?;
+        let names: Vec<_> = entries.iter().map(|(e, _)| e.name.clone()).collect();
+        anyhow::ensure!(
+            names.iter().collect::<std::collections::HashSet<_>>().len() == names.len(),
+            "Duplicate mount name"
+        );
+        if replace {
+            sqlx::query("DELETE FROM mount_entries WHERE tenant_id=$1 AND NOT(name=ANY($2))")
+                .bind(t)
+                .bind(&names)
+                .execute(&mut *tx)
+                .await?;
+        }
+        let mut existing = sqlx::query("SELECT * FROM mount_entries WHERE tenant_id=$1 FOR UPDATE")
+            .bind(t)
+            .fetch_all(&mut *tx)
+            .await?
+            .iter()
+            .map(Self::row_to_mount_entry)
+            .collect::<Result<Vec<_>>>()?;
+        let mut out = vec![];
+        for (e, enabled) in entries {
+            crate::composition::config::validate(&e)?;
+            let old = existing.iter().position(|m| m.name == e.name);
+            let id = if let Some(i) = old {
+                let m = existing.remove(i);
+                anyhow::ensure!(
+                    replace && e.source == m.source && e.is_file == m.is_file,
+                    "Mount name or source conflict"
+                );
+                DefaultPathResolver.validate_no_conflict(&existing, &e.virtual_path, e.is_file)?;
+                sqlx::query("UPDATE mount_entries SET mode=$2,virtual_path=$3,enabled=$4,metadata=$5,updated_at=now() WHERE mount_entry_id=$1")
+                    .bind(m.mount_entry_id).bind(e.mode.as_str()).bind(e.virtual_path.to_string_lossy().as_ref()).bind(enabled).bind(e.metadata).execute(&mut *tx).await?;
+                m.mount_entry_id
+            } else {
+                DefaultPathResolver.validate_no_conflict(&existing, &e.virtual_path, e.is_file)?;
+                Self::insert(&mut tx, t, e, enabled).await?
+            };
+            let mounted = Self::ready(&mut tx, id).await?;
+            existing.push(mounted.clone());
+            out.push(mounted);
+        }
+        tx.commit().await?;
+        Ok(out)
+    }
+
+    async fn ready(c: &mut sqlx::PgConnection, id: Uuid) -> Result<MountEntry> {
+        let row = sqlx::query("SELECT * FROM mount_entries WHERE mount_entry_id=$1")
+            .bind(id)
+            .fetch_one(&mut *c)
+            .await?;
+        let mut m = Self::row_to_mount_entry(&row)?;
+        if m.enabled {
+            crate::composition::io::validate_source(c, &m).await?;
+        }
+        if (matches!(m.source, MountSource::WorkingLayer) || m.mode == MountMode::CopyOnWrite)
+            && m.current_layer_id.is_none()
+        {
+            super::LayerOperations::initialize(c, m.tenant_id, id).await?;
+            m.current_layer_id = sqlx::query_scalar(
+                "SELECT current_layer_id FROM mount_entries WHERE mount_entry_id=$1",
+            )
+            .bind(id)
+            .fetch_one(c)
+            .await?;
+        }
+        Ok(m)
+    }
+
     /// Convert database row to MountEntry
-    fn row_to_mount_entry(&self, row: &sqlx::postgres::PgRow) -> Result<MountEntry> {
+    pub(crate) fn row_to_mount_entry(row: &sqlx::postgres::PgRow) -> Result<MountEntry> {
         use sqlx::Row;
 
         let mount_entry_id: Uuid = row.try_get("mount_entry_id")?;
@@ -86,91 +239,7 @@ impl MountEntryRepository for PgMountEntryRepository {
         tenant_id: Uuid,
         input: CreateMountEntry,
     ) -> Result<MountEntry> {
-        // Validate path doesn't conflict
-        if self.check_path_conflict(tenant_id, &input.virtual_path, input.is_file, None).await? {
-            return Err(anyhow!(
-                "MountPathConflict: path '{}' conflicts with existing mounts",
-                input.virtual_path.display()
-            ));
-        }
-
-        let mount_entry_id = Uuid::new_v4();
-        let now = Utc::now();
-
-        // Extract source fields
-        let (
-            source_type,
-            host_path,
-            source_mount_id,
-            source_layer_id,
-            source_subpath,
-            source_publish_name,
-        ) = match &input.source {
-            MountSource::Host { path } => {
-                ("host", Some(path.to_string_lossy().to_string()), None, None, None, None)
-            }
-            MountSource::Layer { source_mount_id, layer_id, subpath } => (
-                "layer",
-                None,
-                Some(*source_mount_id),
-                *layer_id,
-                subpath.as_ref().map(|p| p.to_string_lossy().to_string()),
-                None,
-            ),
-            MountSource::Published { publish_name, subpath } => (
-                "published",
-                None,
-                None,
-                None,
-                subpath.as_ref().map(|p| p.to_string_lossy().to_string()),
-                Some(publish_name.clone()),
-            ),
-            MountSource::WorkingLayer => ("working_layer", None, None, None, None, None),
-        };
-
-        sqlx::query(
-            r#"
-            INSERT INTO mount_entries (
-                mount_entry_id, tenant_id, name, virtual_path, is_file,
-                source_type, host_path, source_mount_id, source_layer_id,
-                source_subpath, source_publish_name, mode, enabled,
-                metadata, created_at, updated_at
-            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
-            "#,
-        )
-        .bind(mount_entry_id)
-        .bind(tenant_id)
-        .bind(&input.name)
-        .bind(input.virtual_path.to_string_lossy().to_string())
-        .bind(input.is_file)
-        .bind(source_type)
-        .bind(host_path)
-        .bind(source_mount_id)
-        .bind(source_layer_id)
-        .bind(source_subpath)
-        .bind(source_publish_name)
-        .bind(input.mode.as_str())
-        .bind(true) // enabled
-        .bind(&input.metadata)
-        .bind(now)
-        .bind(now)
-        .execute(&self.pool)
-        .await?;
-
-        Ok(MountEntry {
-            mount_entry_id,
-            tenant_id,
-            name: input.name,
-            virtual_path: input.virtual_path,
-            source: input.source,
-            mode: input.mode,
-            is_file: input.is_file,
-            enabled: true,
-            current_layer_id: None,
-            metadata: input.metadata,
-            created_at: now,
-            updated_at: now,
-        })
+        Ok(self.apply(tenant_id, vec![(input, true)], false).await?.remove(0))
     }
 
     async fn get_mount_entry(&self, mount_entry_id: Uuid) -> Result<Option<MountEntry>> {
@@ -180,7 +249,7 @@ impl MountEntryRepository for PgMountEntryRepository {
             .await?;
 
         match row {
-            Some(r) => Ok(Some(self.row_to_mount_entry(&r)?)),
+            Some(r) => Ok(Some(Self::row_to_mount_entry(&r)?)),
             None => Ok(None),
         }
     }
@@ -197,7 +266,7 @@ impl MountEntryRepository for PgMountEntryRepository {
             .await?;
 
         match row {
-            Some(r) => Ok(Some(self.row_to_mount_entry(&r)?)),
+            Some(r) => Ok(Some(Self::row_to_mount_entry(&r)?)),
             None => Ok(None),
         }
     }
@@ -215,7 +284,7 @@ impl MountEntryRepository for PgMountEntryRepository {
                 .await?;
 
         match row {
-            Some(r) => Ok(Some(self.row_to_mount_entry(&r)?)),
+            Some(r) => Ok(Some(Self::row_to_mount_entry(&r)?)),
             None => Ok(None),
         }
     }
@@ -226,7 +295,7 @@ impl MountEntryRepository for PgMountEntryRepository {
             .fetch_all(&self.pool)
             .await?;
 
-        rows.iter().map(|r| self.row_to_mount_entry(r)).collect()
+        rows.iter().map(Self::row_to_mount_entry).collect()
     }
 
     async fn update_mount_entry(
@@ -234,55 +303,14 @@ impl MountEntryRepository for PgMountEntryRepository {
         mount_entry_id: Uuid,
         input: UpdateMountEntry,
     ) -> Result<MountEntry> {
-        let now = Utc::now();
-
-        // Build dynamic UPDATE query
-        let mut updates = Vec::new();
-        let mut bind_count = 1;
-
-        if input.mode.is_some() {
-            updates.push(format!("mode = ${}", bind_count));
-            bind_count += 1;
-        }
-        if input.enabled.is_some() {
-            updates.push(format!("enabled = ${}", bind_count));
-            bind_count += 1;
-        }
-        if input.metadata.is_some() {
-            updates.push(format!("metadata = ${}", bind_count));
-            bind_count += 1;
-        }
-
-        updates.push(format!("updated_at = ${}", bind_count));
-
-        if updates.is_empty() {
-            return Err(anyhow!("No fields to update"));
-        }
-
-        let query_str = format!(
-            "UPDATE mount_entries SET {} WHERE mount_entry_id = ${} RETURNING *",
-            updates.join(", "),
-            bind_count + 1
-        );
-
-        // Only fixed SQL fragments and positional parameter numbers are interpolated.
-        let mut query = sqlx::query(sqlx::AssertSqlSafe(query_str));
-
-        if let Some(mode) = input.mode {
-            query = query.bind(mode.as_str());
-        }
-        if let Some(enabled) = input.enabled {
-            query = query.bind(enabled);
-        }
-        if let Some(metadata) = &input.metadata {
-            query = query.bind(metadata);
-        }
-
-        query = query.bind(now).bind(mount_entry_id);
-
-        let row = query.fetch_one(&self.pool).await?;
-
-        self.row_to_mount_entry(&row)
+        let mut tx = self.pool.begin().await?;
+        let row=sqlx::query("UPDATE mount_entries SET mode=coalesce($2,mode),enabled=coalesce($3,enabled),metadata=coalesce($4,metadata),updated_at=clock_timestamp() WHERE mount_entry_id=$1 RETURNING *")
+        .bind(mount_entry_id).bind(input.mode.map(|v|v.as_str())).bind(input.enabled).bind(input.metadata).fetch_one(&mut *tx).await?;
+        let m = Self::row_to_mount_entry(&row)?;
+        crate::composition::config::mode(&m.source, m.mode)?;
+        let m = Self::ready(&mut tx, mount_entry_id).await?;
+        tx.commit().await?;
+        Ok(m)
     }
 
     async fn delete_mount_entry(&self, mount_entry_id: Uuid) -> Result<bool> {
@@ -299,123 +327,7 @@ impl MountEntryRepository for PgMountEntryRepository {
         tenant_id: Uuid,
         entries: Vec<CreateMountEntry>,
     ) -> Result<Vec<MountEntry>> {
-        // Validate no conflicts within the new entries
-        let resolver = DefaultPathResolver::new();
-        let mut temp_entries = Vec::new();
-
-        for entry in &entries {
-            resolver.validate_no_conflict(&temp_entries, &entry.virtual_path, entry.is_file)?;
-            // Create temporary entry for validation
-            temp_entries.push(MountEntry {
-                mount_entry_id: Uuid::new_v4(),
-                tenant_id,
-                name: entry.name.clone(),
-                virtual_path: entry.virtual_path.clone(),
-                source: entry.source.clone(),
-                mode: entry.mode,
-                is_file: entry.is_file,
-                enabled: true,
-                current_layer_id: None,
-                metadata: entry.metadata.clone(),
-                created_at: Utc::now(),
-                updated_at: Utc::now(),
-            });
-        }
-
-        // Begin transaction
-        let mut tx = self.pool.begin().await?;
-
-        // Delete all existing mounts for this tenant
-        sqlx::query("DELETE FROM mount_entries WHERE tenant_id = $1")
-            .bind(tenant_id)
-            .execute(&mut *tx)
-            .await?;
-
-        // Insert new mounts
-        let mut result = Vec::new();
-        for entry in entries {
-            let mount_entry_id = Uuid::new_v4();
-            let now = Utc::now();
-
-            let (
-                source_type,
-                host_path,
-                source_mount_id,
-                source_layer_id,
-                source_subpath,
-                source_publish_name,
-            ) = match &entry.source {
-                MountSource::Host { path } => {
-                    ("host", Some(path.to_string_lossy().to_string()), None, None, None, None)
-                }
-                MountSource::Layer { source_mount_id, layer_id, subpath } => (
-                    "layer",
-                    None,
-                    Some(*source_mount_id),
-                    *layer_id,
-                    subpath.as_ref().map(|p| p.to_string_lossy().to_string()),
-                    None,
-                ),
-                MountSource::Published { publish_name, subpath } => (
-                    "published",
-                    None,
-                    None,
-                    None,
-                    subpath.as_ref().map(|p| p.to_string_lossy().to_string()),
-                    Some(publish_name.clone()),
-                ),
-                MountSource::WorkingLayer => ("working_layer", None, None, None, None, None),
-            };
-
-            sqlx::query(
-                r#"
-                INSERT INTO mount_entries (
-                    mount_entry_id, tenant_id, name, virtual_path, is_file,
-                    source_type, host_path, source_mount_id, source_layer_id,
-                    source_subpath, source_publish_name, mode, enabled,
-                    metadata, created_at, updated_at
-                ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
-                "#,
-            )
-            .bind(mount_entry_id)
-            .bind(tenant_id)
-            .bind(&entry.name)
-            .bind(entry.virtual_path.to_string_lossy().to_string())
-            .bind(entry.is_file)
-            .bind(source_type)
-            .bind(host_path)
-            .bind(source_mount_id)
-            .bind(source_layer_id)
-            .bind(source_subpath)
-            .bind(source_publish_name)
-            .bind(entry.mode.as_str())
-            .bind(true)
-            .bind(&entry.metadata)
-            .bind(now)
-            .bind(now)
-            .execute(&mut *tx)
-            .await?;
-
-            result.push(MountEntry {
-                mount_entry_id,
-                tenant_id,
-                name: entry.name,
-                virtual_path: entry.virtual_path,
-                source: entry.source,
-                mode: entry.mode,
-                is_file: entry.is_file,
-                enabled: true,
-                current_layer_id: None,
-                metadata: entry.metadata,
-                created_at: now,
-                updated_at: now,
-            });
-        }
-
-        // Commit transaction
-        tx.commit().await?;
-
-        Ok(result)
+        self.apply(tenant_id, entries.into_iter().map(|e| (e, true)).collect(), true).await
     }
 
     async fn check_path_conflict(

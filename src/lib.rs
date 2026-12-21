@@ -1,10 +1,17 @@
-#[cfg(feature = "experimental-composition")]
+pub mod api;
+pub mod audit;
+pub mod cache;
 pub mod composition;
 pub mod config;
 pub mod csi;
 pub mod fs;
 pub mod fuse;
 pub mod layer;
+mod records;
+pub use records::{archive, policy};
 pub mod storage;
+mod timestamp;
 pub mod types;
+mod upstream;
 pub mod wasi;
+pub use timestamp::Timestamp;

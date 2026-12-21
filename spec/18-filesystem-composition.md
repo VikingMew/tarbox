@@ -1,5 +1,7 @@
 # Spec 18: 文件系统组合 (Filesystem Composition)
 
+> Phase 5 已默认启用。本文记录设计意图。[操作指南](../docs/composition.md)列出了实际 CLI、HTTP、来源标识符与数据生命周期。直接 Layer 引用在租户内解析，跨租户共享必须通过获授权的发布。每个挂载的快照由独立层链管理。
+
 ## 概述
 
 Tarbox 支持将多个来源的文件系统组合成一个 Tenant 的统一视图。这类似于 Docker 的 overlay 但更灵活——可以指定不同路径使用不同的数据源。
@@ -640,73 +642,13 @@ pub trait LayerPublisher {
 
 ### 权限检查
 
-```rust
-async fn add_mount(&self, tenant_id: Uuid, entry: CreateMountEntry) -> Result<MountEntry> {
-    // 检查 Layer source 的访问权限
-    if let MountSource::Layer { tenant_id: source_tenant, layer_id, .. } = &entry.source {
-        if *source_tenant != tenant_id {
-            // 非 owner，检查是否已发布
-            let layer = self.get_layer(*layer_id).await?;
-            
-            if !layer.is_published {
-                return Err(anyhow!("Access denied: layer not published"));
-            }
-            
-            // 检查 scope
-            match layer.publish_scope {
-                PublishScope::Public => { /* OK */ }
-                PublishScope::AllowList(allowed) => {
-                    if !allowed.contains(&tenant_id) {
-                        return Err(anyhow!("Access denied: tenant not in allow list"));
-                    }
-                }
-            }
-        }
-        
-        // 非 owner 不能用 rw 模式
-        if *source_tenant != tenant_id && entry.mode == MountMode::ReadWrite {
-            return Err(anyhow!("Cannot mount other tenant's layer as read-write"));
-        }
-    }
-    
-    // ... 创建挂载 ...
-}
-```
+配置由 `src/composition/config.rs` 解析。跨租户 Layer 引用必须先解析为可访问的发布。文件操作在 `src/composition/io.rs` 中重新检查来源挂载、租户、目标层及发布范围。来源停用、取消发布或撤销授权后，既有挂载不能继续读取私有副本或快照。只有 WorkingLayer 可以发布。切换工作层时，动态发布跟随新工作层，固定发布保持原有层 ID。
+
+Host 默认拒绝访问。`src/composition/host.rs` 按授权目录逐级打开，拒绝符号链接和多链接文件。路径解析结果不能替代访问时的检查。
 
 ### Copy-on-Write 实现
 
-```rust
-async fn write_file(&self, tenant_id: Uuid, path: &Path, data: &[u8]) -> Result<()> {
-    let resolved = self.resolve_path(tenant_id, path).await?;
-    
-    match resolved.mount_entry.mode {
-        MountMode::ReadOnly => {
-            return Err(anyhow!("EROFS: Read-only mount"));
-        }
-        
-        MountMode::ReadWrite => {
-            match resolved.source {
-                ResolvedSource::Host { path } => {
-                    std::fs::write(path, data)?;
-                }
-                ResolvedSource::WorkingLayer { path } => {
-                    self.write_to_working_layer(tenant_id, &path, data).await?;
-                }
-                ResolvedSource::Layer { .. } => {
-                    return Err(anyhow!("Cannot write directly to layer"));
-                }
-            }
-        }
-        
-        MountMode::CopyOnWrite => {
-            // 写入到 WorkingLayer，保持相同的虚拟路径
-            self.write_to_working_layer(tenant_id, path, data).await?;
-        }
-    }
-    
-    Ok(())
-}
-```
+每个可写层以 `mount_nodes` 记录变更路径。读取同一路径时最近层优先。删除标记同时遮蔽下层目录后续新增的子项。快照轮换用 `mount_lower` 固定外部源内容，恢复时保留恢复前的工作层，再从指定快照分叉。批量快照按挂载 ID 排序加锁，共用数据库事务。Host 直写不参加数据库事务。
 
 ## 使用场景
 
@@ -860,7 +802,7 @@ Tenant: agent-002
 
 ### 访问控制
 
-1. **Layer 访问**：只有 owner 可写，其他 tenant 需要 is_published=true 才能读
+1. **Layer 访问**：只有 owner 可写，其他租户需要有效发布及对应的访问授权
 2. **Host 目录**：配置白名单，限制可挂载的宿主机路径
 3. **审计**：记录跨 tenant 访问
 
@@ -869,16 +811,11 @@ Tenant: agent-002
 ```toml
 [security.host_mounts]
 allowed_paths = [
-    "/usr",
-    "/bin",
-    "/lib",
-    "/lib64",
     "/var/tarbox/shared",
 ]
 
 denied_paths = [
-    "/etc/passwd",
-    "/etc/shadow",
+    "/var/tarbox/shared/private",
 ]
 ```
 
@@ -887,15 +824,15 @@ denied_paths = [
 ### 与 Layer 系统集成
 
 - Layer 已有 tenant_id 字段，天然支持 owner 模型
-- 新增 is_published, publish_name 等字段
+- published_mounts 保存发布名称、目标、范围和允许访问的租户
 - 发布不影响 layer 的 COW 和 checkpoint 功能
 
 ### 与 FUSE 集成
 
-- FUSE 调用 CompositionManager.resolve_path()
+- FUSE 通过 FileSystem 使用组合路径解析与权限检查
 - 根据解析结果决定数据来源和写入目标
 
-## 迁移计划
+## 实施阶段（已完成）
 
 ### Phase 1: 基础实现
 - mount_entries 表
@@ -903,7 +840,7 @@ denied_paths = [
 - Host 和 WorkingLayer 支持
 
 ### Phase 2: Layer 发布
-- 扩展 layers 表
+- 建立 published_mounts 与挂载层链的约束
 - 发布/取消发布 API
 - 跨 tenant 只读访问
 
@@ -916,8 +853,4 @@ denied_paths = [
 
 本 spec 取代 spec/12-native-mounting.md。
 
-与之前 shared_layers 表设计的区别：
-- **之前**：单独的 shared_layers 表，需要额外管理
-- **现在**：直接在 layers 表添加发布字段，更简单
-- **之前**：共享层概念独立于 layer
-- **现在**：发布只是 layer 的一个属性，owner 不变
+发布记录引用来源挂载或固定层，所有权仍归来源租户。取消发布保留原始数据。

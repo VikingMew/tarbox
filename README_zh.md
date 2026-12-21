@@ -24,13 +24,13 @@ Tarbox 是一个将所有数据存储在 PostgreSQL 中的 FUSE 文件系统。�
 
 - **可靠存储** - PostgreSQL ACID 保证
 - **版本控制** - Docker 风格的层和 Git 风格的文本差异
-- **审计日志** - 追踪每个文件操作
+- **审计日志** - 按级别记录核心文件操作
 - **多租户** - 每个租户完全数据隔离
 - **云原生** - 准备好 Kubernetes 部署
 
 **⚠️ Alpha 阶段**：Tarbox 目前处于 alpha 阶段。核心功能已可用并经过测试，但项目仍在积极开发中。我们欢迎早期用户测试并针对真实场景提供反馈！
 
-**当前状态**：核心文件系统和分层存储已有实现。Kubernetes CSI、WASI 和审计集成仍在开发中。
+核心存储、CSI 快照与配额、WASI 偏移写入及文件系统审计已接入。Axum REST 已支持文件、层管理与审计查询。通用文件系统 gRPC 尚未实现。
 
 **平台支持**：完全支持 Linux。由于 `fuser` crate 的限制，macOS 支持尚不完整（需要 macFUSE 和条件编译）。详见 [Task 17](task/17-macos-fuse-support.md)。
 
@@ -49,11 +49,11 @@ Tarbox 是一个将所有数据存储在 PostgreSQL 中的 FUSE 文件系统。�
 
 ### 🚧 开发中
 
-- Kubernetes CSI 使用 tonic 提供 gRPC 服务。通用 REST 和 gRPC 文件接口尚未实现，不能用于生产。
-- 组合存储实验功能默认关闭。使用 `cargo test --features experimental-composition --test composition_e2e` 验证数据库路径解析和挂载点层链。设置 DATABASE_URL 指向专用测试库。FileSystem 拒绝打开已启用组合挂载的租户。HTTP 和 CLI 组合命令待开发。
-- **审计日志集成**：数据库 schema 已完成，文件系统集成进行中
-- **WASI 适配器**：用于 WASI 运行时的文件描述符 API，crate 规划已完成
-- **性能优化**：LRU 缓存实现和查询调优
+- CSI 使用 tonic，通用文件 gRPC 尚未实现。[Axum REST](docs/rest.md) 支持文件及层操作、版本差异和实时审计查询。租户管理独立部署。
+- 默认启用[文件系统组合](docs/composition.md)。CLI 和 REST 支持多源挂载、按挂载点快照及跨租户发布。Host 默认拒绝访问。应用整份配置会删除遗漏的挂载及其私有历史。
+- 审计覆盖核心文件操作并记录 FUSE 请求身份。独立的[受控记录服务](docs/records.md)提供哈希链与[归档核验](docs/record-archive.md)。[自管 PostgreSQL 部署](deploy/postgres/README.md)使用 pgAudit、pgBackRest 和 cron。适用范围见 [ALCOA++ 设计与差距分析](spec/19-alcoa-compliance.md)。
+- 主 crate 内的 WASI 适配器支持定位、覆盖写和追加。
+- Moka 缓存不可变文本块、inode 元数据和路径。运行 `cargo bench --bench text_cache` 测量查找耗时。
 - **macOS 支持**：macFUSE 的 FUSE 适配器
 
 ---
@@ -65,7 +65,7 @@ Tarbox 是一个将所有数据存储在 PostgreSQL 中的 FUSE 文件系统。�
 - PostgreSQL 16+
 - FUSE3 (Linux: `libfuse3-dev`)
 - Protocol Buffers 编译器 (Linux: `protobuf-compiler`)
-- Rust 1.100+（仅原生构建需要）
+- 原生构建需要 Rust 1.100+
 
 ### 方式一：Docker Compose（推荐）
 
@@ -112,11 +112,18 @@ export DATABASE_URL=postgres://postgres:postgres@localhost:5432/tarbox
 ./target/release/tarbox tenant create myagent
 ```
 
+### HTTP 服务
+
+运行 `tarbox init` 完成迁移，设置密钥 `TARBOX_API_TOKEN` 后执行 `tarbox --tenant myagent serve`。默认监听回环地址，令牌同时授予文件写权限和审计查询权限。远程使用需配置 TLS。设置 `TARBOX_AUDIT_LEVEL=full` 可记录写入前后哈希和文本差异统计。删除租户会保留历史审计数据。详见[接口与保留策略](docs/rest.md)。
+
+数据库文件变更与启用的成功审计同事务提交。可用 TARBOX_AUDIT_CONFIG 指定[路径及租户规则](config/audit.toml)。队列策略、分区归档和 Host 限制见[审计运维及验收](docs/audit.md)。
+
 ### 基础使用
 
 ```bash
 # CLI 文件操作
 tarbox --tenant myagent mkdir /workspace
+tarbox --tenant myagent touch /workspace/config.txt
 tarbox --tenant myagent write /workspace/config.txt "key=value"
 tarbox --tenant myagent cat /workspace/config.txt
 tarbox --tenant myagent ls /workspace
@@ -276,9 +283,9 @@ cargo fmt --all && cargo clippy --all-targets -- -D warnings && cargo test --lib
 - **连接池**：可配置的连接限制
 - **内容寻址**：去重优化
 - **异步 I/O**：使用 tokio 运行时
-- **LRU 缓存**：元数据和数据块缓存（计划中）
+- 路径和 inode 查询通过 PostgreSQL 租户版本号识别跨进程变更。
 
-性能基准测试即将推出。
+运行 `cargo bench --bench text_cache` 查看 Criterion 缓存命中与未命中的查找耗时。
 
 ---
 

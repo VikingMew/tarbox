@@ -102,10 +102,10 @@ impl LayerPublisher {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Timestamp;
     use crate::storage::models::mount_entry::MountMode;
     use crate::storage::models::published_mount::{PublishScope, PublishTarget};
     use crate::storage::traits::{MockMountEntryRepository, MockPublishedMountRepository};
-    use chrono::Utc;
     use std::path::PathBuf;
 
     fn create_mock_mount(
@@ -124,8 +124,8 @@ mod tests {
             enabled: true,
             current_layer_id: Some(Uuid::new_v4()),
             metadata: None,
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
+            created_at: Timestamp::now(),
+            updated_at: Timestamp::now(),
         }
     }
 
@@ -151,8 +151,8 @@ mod tests {
                 description: input.description,
                 target: input.target,
                 scope: input.scope,
-                created_at: Utc::now(),
-                updated_at: Utc::now(),
+                created_at: Timestamp::now(),
+                updated_at: Timestamp::now(),
             })
         });
 

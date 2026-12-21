@@ -39,7 +39,7 @@ env:
 jobs:
   e2e-tests:
     name: E2E Tests with PostgreSQL
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
 
     services:
       postgres:
@@ -107,8 +107,31 @@ jobs:
           sqlx database create || true
           sqlx migrate run
 
-      - name: Verify experimental mount chains
-        run: cargo test --features experimental-composition --test composition_e2e --test csi_wasi_e2e
+      - name: Smoke test the audited Compose deployment
+        run: |
+          export POSTGRES_PASSWORD="$(openssl rand -hex 24)"
+          export PGBACKREST_REPO1_CIPHER_PASS="$(openssl rand -hex 32)"
+          export DATABASE_URL="postgres://postgres:$POSTGRES_PASSWORD@127.0.0.1:55432/tarbox"
+          export COMPOSE_FILE=deploy/postgres/compose.yaml
+          trap 'docker compose down --volumes' EXIT
+          docker compose up --build --wait --wait-timeout 120
+          docker compose exec -T -u postgres postgres pgbackrest --stanza=tarbox stanza-create
+          docker compose exec -T -u postgres postgres pgbackrest --stanza=tarbox check
+          cargo run --locked -- init
+          docker compose exec -T -u postgres postgres psql -X -d tarbox -f /etc/tarbox/audit.sql
+          docker compose exec -T -u postgres postgres psql -X -d tarbox -v ON_ERROR_STOP=1 \
+            -c 'UPDATE record_policy SET enabled=false WHERE false'
+          docker compose logs postgres 2>&1 | grep 'AUDIT: OBJECT,.*UPDATE,TABLE,public.record_policy'
+          docker compose exec -T -u postgres postgres pgbackrest --stanza=tarbox --type=full backup
+
+      - name: Exercise database auditing and encrypted point-in-time recovery
+        run: |
+          sudo apt-get install -y postgresql-16 postgresql-16-pgaudit pgbackrest jq
+          export PATH=/usr/lib/postgresql/16/bin:$PATH
+          cargo test --locked --test regulated_records disaster_recovery -- --ignored
+
+      - name: Verify mount composition, publication, HTTP and CLI
+        run: cargo test --locked --test composition_e2e --test mount_io --test composition_http --test composition_cli --test csi_wasi_e2e -- --test-threads=4
         env:
           DATABASE_URL: postgres://postgres:postgres@localhost:5432/tarbox
 
@@ -131,7 +154,7 @@ jobs:
           DATABASE_URL: postgres://postgres:postgres@localhost:5432/tarbox
 
       - name: Run E2E tests - Audit
-        run: cargo test --test audit_e2e_test --verbose
+        run: cargo test --test audit_e2e_test --test audit_system_integration_test --test rest_audit --test regulated_records --verbose
         env:
           DATABASE_URL: postgres://postgres:postgres@localhost:5432/tarbox
 
@@ -185,7 +208,7 @@ jobs:
           DATABASE_URL: postgres://postgres:postgres@localhost:5432/tarbox
         run: |
           cargo llvm-cov clean
-          cargo llvm-cov --lib --test filesystem_integration_test --test fuse_backend_integration_test --test storage_e2e_test --test audit_e2e_test --test layer_integration_test --test text_storage_integration_test
+          cargo llvm-cov --lib --test filesystem_integration_test --test fuse_backend_integration_test --test storage_e2e_test --test audit_e2e_test --test audit_system_integration_test --test rest_audit --test composition_http --test layer_integration_test --test text_storage_integration_test
 
       - name: Upload coverage to Codecov
         uses: codecov/codecov-action@v4

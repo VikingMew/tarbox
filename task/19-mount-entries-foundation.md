@@ -1,5 +1,7 @@
 # Task 19: 挂载条目基础设施 (Mount Entries Foundation)
 
+> 已完成。下文保留设计示例，实际接口与验收步骤见[文件系统组合指南](../docs/composition.md)。
+
 ## 概述
 
 实现 spec/18（文件系统组合）的基础数据结构和数据库层，包括 mount_entries 表、MountSource 类型、路径解析核心逻辑。
@@ -339,16 +341,16 @@ migrations/
 
 ## 完成标准
 
-- [ ] 数据库 migration 文件创建并可执行
-- [ ] MountEntry 相关数据结构实现
-- [ ] MountEntryRepository trait 和实现
-- [ ] PathResolver 实现
-- [ ] 路径冲突验证逻辑
-- [ ] 30+ 单元测试通过
-- [ ] 15+ 集成测试通过
-- [ ] cargo fmt 通过
-- [ ] cargo clippy 通过
-- [ ] 测试覆盖率 > 80%
+- [x] 数据库 migration 文件创建并可执行
+- [x] MountEntry 相关数据结构实现
+- [x] MountEntryRepository trait 和实现
+- [x] PathResolver 实现
+- [x] 路径冲突验证逻辑
+- [x] 30+ 单元测试通过
+- [x] 15+ 集成测试通过
+- [x] cargo fmt 通过
+- [x] cargo clippy 通过
+- [x] 测试覆盖率 > 80%
 
 ## 预计工作量
 

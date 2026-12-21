@@ -20,7 +20,7 @@ impl<'a> TextBlockOperations<'a> {
     }
 
     /// Compute content hash using blake3
-    fn compute_content_hash(content: &str) -> String {
+    pub(crate) fn compute_content_hash(content: &str) -> String {
         let hash = blake3::hash(content.as_bytes());
         hash.to_hex().to_string()
     }
@@ -33,6 +33,10 @@ impl<'a> TextBlockRepository for TextBlockOperations<'a> {
 
         // Try to find existing block with same hash (deduplication)
         if let Some(existing) = self.get_block_by_hash(&content_hash).await? {
+            anyhow::ensure!(
+                existing.content == input.content,
+                "Stored text block has a mismatched digest"
+            );
             // Block already exists, just return it (ref_count will be incremented separately)
             tracing::debug!(
                 block_id = %existing.block_id,
@@ -52,6 +56,7 @@ impl<'a> TextBlockRepository for TextBlockOperations<'a> {
                 block_id, content_hash, content, line_count, byte_size, encoding, ref_count
             )
             VALUES ($1, $2, $3, $4, $5, $6, 0)
+            ON CONFLICT (content_hash) DO NOTHING
             RETURNING block_id, content_hash, content, line_count, byte_size, encoding,
                       ref_count, created_at, last_accessed_at
             "#,
@@ -62,8 +67,19 @@ impl<'a> TextBlockRepository for TextBlockOperations<'a> {
         .bind(line_count)
         .bind(byte_size)
         .bind(&input.encoding)
-        .fetch_one(self.pool)
+        .fetch_optional(self.pool)
         .await?;
+        let Some(block) = block else {
+            let concurrent = self
+                .get_block_by_hash(&content_hash)
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("Concurrent text block disappeared"))?;
+            anyhow::ensure!(
+                concurrent.content == input.content,
+                "Concurrent block content mismatch"
+            );
+            return Ok(concurrent);
+        };
 
         tracing::debug!(
             block_id = %block_id,

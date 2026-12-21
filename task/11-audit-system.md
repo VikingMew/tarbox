@@ -2,7 +2,7 @@
 
 ## 状态
 
-**📅 计划中**
+**✅ 已完成**。操作方法见[审计运维及验收](../docs/audit.md)，受控证据链见 [Spec 19](../spec/19-alcoa-compliance.md)。本任务采用数据库事务、Tokio、PostgreSQL 通知和现有服务，按连接池共享写入器。以下为实施与验收对照。
 
 ## 目标
 
@@ -37,303 +37,41 @@
 - spec/10-text-file-optimization.md - 文本文件变化追踪
 - spec/07-performance.md - 性能优化策略
 
-## 实现内容
+## 实现内容与测试证据
 
-### 1. 审计配置系统
+| 能力 | 实现及验证 |
+| --- | --- |
+| 五级审计、租户与路径规则 | [配置](../src/audit/config.rs)、[TOML](../config/audit.toml)。config_rules 测试优先级、操作采样和无效配置 |
+| 队列、批量写入、提交确认 | [写入器](../src/audit/queue.rs) 使用 Tokio 有界队列，按数量或超时写入。record、record_sync、flush、shutdown 支持不同确认时点。重试已确认回滚的瞬态错误。queue_backpressure_flush_and_shutdown 以两个队列槽位验证 2049 个不同事件 |
+| 满载与采样 | [采样器](../src/audit/sampler.rs) 实现随机、每秒限速和读窗口首尾合并。遵循无静默丢失原则，满载时阻塞，禁用原设计中的队满丢弃。失败、变更、跨租户发布访问豁免读取采样。smart_sampler、timed_sample_and_flush_preserve_tail 验证定时器与刷新 |
+| 事务与文本变化 | [文件操作](../src/fs/operations.rs)、[组合读写](../src/composition/io.rs)、[COW](../src/layer/cow.rs)。按连续变更段计算增删改和新旧行数。rollback_includes_namespace_and_content、mount_atomicity_and_text、checkpoint_failure_rolls_back 注入审计失败并验证回滚 |
+| 查询与分析 | [查询构建器](../src/audit/query.rs) 支持时间、路径、操作、文本变化、顺序和游标。支持路径访问频率、主体和用户行为、时间桶、计数、总量、耗时和异常筛查。rules_sampling_and_analysis、error_contract_and_analysis 验证过滤与结果 |
+| 实时监控 | PostgreSQL LISTEN/NOTIFY 为不同进程提供订阅，[SSE](../src/api.rs) 与 CLI 共用租户限定的通知解析。layer_http_and_stream 检查实时推送。断线用持久日志补查 |
+| FUSE 集成 | [适配器](../src/fuse/adapter.rs) 和 [后端](../src/fuse/backend.rs) 记录内核身份、执行时间及错误码。captured_operation 验证回调失败，[真实挂载测试](../tests/fuse_mount_e2e_test.rs) 验证实际操作与身份 |
+| CLI 与保留期 | [CLI](../src/cli/audit.rs) 提供 query、stats、watch、export 及 cleanup。command_line 验证旧参数、查询、聚合、JSON 和 CSV，archive_only_complete_tenant_months 检查试运行、跨租户保护与归档不可变性。按不可变要求将过期月份移出热表，保留只读归档 |
+| 监控 | [Prometheus](../src/audit/metrics.rs) 计数、积压、失败、批量大小和延迟。/system/status 提供健康状态。failed_worker_never_acknowledges 验证写入失败不会误报成功 |
 
-- [ ] **审计级别定义** (`src/audit/level.rs`)
-  - AuditLevel 枚举 (None, Basic, Standard, Full, Debug)
-  - 每个级别包含的操作类型
-  - 级别判断逻辑 (should_audit_operation)
+## 实测结果
 
-- [ ] **审计配置** (`src/audit/config.rs`)
-  - AuditConfig 结构体
-  - 全局默认级别
-  - 按路径配置规则 (path pattern -> level)
-  - 按租户配置 (tenant_id -> level)
-  - 采样率配置
-  - 队列大小配置
-  - 从 TOML 加载配置
+2026-12-19 在 Rust 1.100.1、PostgreSQL 18.7 的本地独立数据库中执行。审计覆盖率按 src/audit.rs、src/audit/、src/storage/audit.rs、src/cli/audit.rs 的 LLVM 可执行行统计。不同构建的可执行行数有差异。运行 [scripts/audit-coverage.sh](../scripts/audit-coverage.sh) 可复查门槛。
 
-- [ ] **配置文件支持** (`config/audit.toml`)
-  ```toml
-  [audit]
-  level = "standard"
-  queue_size = 10000
-  batch_size = 1000
-  batch_timeout_ms = 1000
-  
-  [[audit.rules]]
-  path = "/sensitive/*"
-  level = "full"
-  
-  [[audit.rules]]
-  path = "/tmp/*"
-  level = "basic"
-  
-  [audit.sampling]
-  read_operations = 0.01  # 1% 采样
-  getattr_operations = 0.001  # 0.1% 采样
-  ```
+| 口径 | 通过行数 | 行覆盖率 |
+| --- | --- | --- |
+| 单元测试 | 818 / 1162 | 70.40% |
+| 集成测试 | 804 / 934 | 86.08% |
+| 合并 | 1081 / 1162 | 93.03% |
 
-### 2. 异步批量写入
+[基准程序](../benches/audit_benchmark.rs) 使用带索引和通知触发器的正式迁移。原动态 SQL 复测曾降至 49,240 条/秒。换用固定 SQL 与 PostgreSQL 数组批量插入后，开启 fsync 和 synchronous_commit 连续测试三个空库。每轮核对入库总数与不同事件标识数，均为 100,000。平均事件行大小 268 字节，不包含索引、WAL 和备份。查询耗时单位为毫秒。异步入队 P99 与持久化耗时分开测量，吞吐包含最终提交。
 
-- [ ] **审计事件队列** (`src/audit/queue.rs`)
-  - AuditEvent 结构体（扩展 CreateAuditLogInput）
-  - 有界队列 (tokio::sync::mpsc::channel)
-  - 队列满时策略（Drop/Block/Sample）
-  - 队列统计 (dropped_count, queued_count)
+| 轮次 | 每秒提交事件 | 入队 P99 | 简单查询 | 聚合 | 分析 |
+| --- | --- | --- | --- | --- | --- |
+| 1 | 85,038 | 1.164 µs | 4.080 | 64.459 | 31.557 |
+| 2 | 93,899 | 1.161 µs | 3.902 | 61.784 | 30.528 |
+| 3 | 92,428 | 1.169 µs | 4.155 | 66.168 | 30.748 |
 
-- [ ] **批量写入器** (`src/audit/writer.rs`)
-  - AuditWriter 结构体
-  - 后台 tokio 任务
-  - 批量累积逻辑 (N条或T秒)
-  - 使用 PostgreSQL COPY 或批量 INSERT
-  - 错误重试机制
-  - 优雅关闭 (flush pending)
+最终版本另用新库复测，100,000 条全部入库且标识互异，吞吐为每秒 84,591 条，异步入队 P99 为 1.223 µs，简单查询 4.042 ms，聚合 61.935 ms，分析 36.414 ms。
 
-- [ ] **审计服务** (`src/audit/service.rs`)
-  - AuditService 结构体（全局单例）
-  - record() 方法（发送到队列）
-  - record_sync() 方法（同步写入，用于关键操作）
-  - flush() 方法（强制刷新队列）
-  - shutdown() 方法（优雅关闭）
-  - 统计信息 (total_recorded, total_dropped)
-
-### 3. 采样策略
-
-- [ ] **采样器** (`src/audit/sampler.rs`)
-  - Sampler trait
-  - RandomSampler - 随机采样
-  - RateLimiter - 限流采样
-  - SmartSampler - 智能采样
-    - 同文件连续read：只记录首次和最后一次
-    - 错误操作：始终记录
-    - 首次访问：始终记录
-
-- [ ] **采样规则配置**
-  - 按操作类型配置采样率
-  - 按路径pattern配置采样率
-  - 错误操作豁免采样
-
-### 4. 文本文件变化追踪
-
-- [ ] **文本变化计算** (`src/audit/text_changes.rs`)
-  - TextChanges 结构体
-    ```rust
-    pub struct TextChanges {
-        pub is_text_file: bool,
-        pub lines_added: i32,
-        pub lines_deleted: i32,
-        pub lines_modified: i32,
-        pub old_line_count: i32,
-        pub new_line_count: i32,
-        pub change_summary: Option<String>,
-    }
-    ```
-  - compute_text_diff() 函数（使用 similar crate）
-  - 异步计算支持
-  - 大文件跳过阈值
-  - 结果序列化为 JSON（存入 metadata 字段）
-
-- [ ] **集成到文件写入**
-  - FileSystem::write_file() 调用时计算 diff
-  - 仅对文本文件计算
-  - 配置开关控制是否启用
-
-### 5. 查询接口增强
-
-- [ ] **高级查询构建器** (`src/audit/query.rs`)
-  - AuditQueryBuilder
-  - 链式API (.time_range(), .operation(), .path())
-  - 文本文件过滤 (.text_file_only())
-  - 排序和分页
-  - 执行返回 Vec\<AuditLog\>
-
-- [ ] **聚合查询** (`src/audit/aggregate.rs`)
-  - AggregateQuery
-  - group_by() - 按字段分组
-  - time_bucket() - 时间序列分桶
-  - count(), sum(), avg(), min(), max()
-  - 执行返回聚合结果
-
-- [ ] **行为分析** (`src/audit/analysis.rs`)
-  - access_pattern() - 文件访问模式分析
-  - agent_behavior() - Agent 行为统计
-  - frequent_files() - 高频访问文件
-  - anomaly_detection() - 异常行为检测
-    - 短时间大量删除
-    - 大规模文本修改
-    - 异常访问模式
-
-### 6. 实时流式审计
-
-- [ ] **审计流** (`src/audit/stream.rs`)
-  - AuditStream 结构体
-  - 基于 tokio::sync::broadcast
-  - subscribe() 方法（返回 Stream）
-  - filter() 方法（过滤条件）
-  - 支持多个订阅者
-
-- [ ] **流式API**
-  ```rust
-  let stream = audit.subscribe()
-      .filter(|event| event.operation == "write")
-      .await;
-  
-  while let Some(event) = stream.next().await {
-      process_event(event);
-  }
-  ```
-
-### 7. FUSE 层集成
-
-- [ ] **FUSE 操作审计** (`src/fuse/audit.rs`)
-  - audit_fuse_operation() 辅助函数
-  - 在每个 FUSE 操作完成后调用
-  - 记录操作类型、路径、结果、耗时
-  - 异步发送到审计队列
-
-- [ ] **集成点改造**
-  - 修改 src/fuse/adapter.rs 中的所有操作
-  - 添加计时和结果记录
-  - 示例：
-    ```rust
-    fn read(&self, path: &str, ...) -> Result<Vec<u8>> {
-        let start = Instant::now();
-        let result = self.backend.read_file(path).await;
-        
-        audit::record_async(AuditEvent {
-            operation: "read",
-            path: path.to_string(),
-            success: result.is_ok(),
-            duration_ms: start.elapsed().as_millis() as i64,
-            bytes_read: result.as_ref().map(|d| d.len()).unwrap_or(0) as i64,
-            error_message: result.as_ref().err().map(|e| e.to_string()),
-            ...
-        });
-        
-        result
-    }
-    ```
-
-### 8. CLI 工具集成
-
-- [ ] **审计查询命令** (`src/cli/audit.rs`)
-  - `tarbox audit query` - 查询审计日志
-    - --path <pattern>
-    - --operation <op>
-    - --time-range <range>
-    - --limit <n>
-  - `tarbox audit stats` - 统计信息
-    - --group-by <field>
-    - --time-range <range>
-  - `tarbox audit export` - 导出审计
-    - --format json|csv
-    - --output <file>
-  - `tarbox audit cleanup` - 清理旧数据
-    - --before <date>
-    - --dry-run
-
-- [ ] **实时监控命令**
-  - `tarbox audit watch` - 实时观察审计事件
-    - --filter <expr>
-    - 类似 `tail -f`
-
-### 9. 监控和指标
-
-- [ ] **Prometheus 指标** (`src/audit/metrics.rs`)
-  - tarbox_audit_events_total (counter) - 总事件数
-  - tarbox_audit_queue_size (gauge) - 队列大小
-  - tarbox_audit_write_latency (histogram) - 写入延迟
-  - tarbox_audit_dropped_total (counter) - 丢弃事件数
-  - tarbox_audit_batch_size (histogram) - 批量大小
-
-- [ ] **健康检查**
-  - 队列是否正常
-  - 写入器是否运行
-  - 丢弃率是否过高
-
-### 10. 测试
-
-- [ ] **单元测试**
-  - 审计级别判断逻辑
-  - 采样器逻辑
-  - 文本变化计算
-  - 查询构建器
-
-- [ ] **集成测试** (`tests/audit_system_integration_test.rs`)
-  - test_async_batch_write - 异步批量写入
-  - test_queue_full_strategy - 队列满载策略
-  - test_audit_levels - 审计级别控制
-  - test_sampling - 采样策略
-  - test_text_changes_tracking - 文本变化追踪
-  - test_advanced_query - 高级查询
-  - test_aggregate_stats - 聚合统计
-  - test_real_time_stream - 实时流
-  - test_fuse_integration - FUSE 集成
-  - test_performance_high_load - 高负载性能测试
-
-- [ ] **性能测试** (`benches/audit_benchmark.rs`)
-  - 批量写入吞吐量（目标: >50k events/s）
-  - 查询性能（简单查询 <100ms）
-  - 队列性能（P99 延迟 <10ms）
-
-## 架构要点
-
-### 异步写入架构
-
-```
-┌─────────────┐
-│ FUSE 操作   │
-└──────┬──────┘
-       │ audit::record_async()
-       ▼
-┌─────────────────┐
-│ Bounded Queue   │ (10k events)
-│ (mpsc channel)  │
-└──────┬──────────┘
-       │ background task
-       ▼
-┌─────────────────┐
-│ Batch Accumulator│ (1000 events or 1s)
-└──────┬──────────┘
-       │ bulk insert
-       ▼
-┌─────────────────┐
-│ PostgreSQL      │
-│ (audit_logs)    │
-└─────────────────┘
-```
-
-### 审计级别决策树
-
-```
-operation = "getattr"
-  └─> level = none/basic? -> skip
-  └─> level = standard? -> skip
-  └─> level = full/debug? -> record
-
-operation = "write"
-  └─> level = none? -> skip
-  └─> level >= basic? -> record
-
-operation = "read"
-  └─> level = none/basic? -> skip
-  └─> level >= standard? -> record (with sampling)
-```
-
-### 文本变化集成
-
-```rust
-// In FileSystem::write_file()
-if is_text_file(&path) && audit_config.enable_text_analysis {
-    let old_content = self.read_file(&path).await.ok();
-    let text_changes = compute_text_diff(old_content, new_content);
-    
-    audit_event.metadata.insert("text_changes", json!(text_changes));
-}
-```
+测试入口包括 [审计系统](../tests/audit_system_integration_test.rs)、[仓储](../tests/audit_e2e_test.rs)、[REST](../tests/rest_audit.rs) 和 [FUSE](../tests/fuse_mount_e2e_test.rs)。以上数据只覆盖本地测试负载。Host、异步队列和受控记录边界见[操作指南](../docs/audit.md)。
 
 ## 性能目标
 
@@ -357,80 +95,30 @@ if is_text_file(&path) && audit_config.enable_text_analysis {
 ## 验收标准
 
 ### 核心功能
-- [ ] 审计级别配置系统实现
-- [ ] 异步批量写入正常工作
-- [ ] 队列满载策略正确执行
-- [ ] 采样策略正确工作
-- [ ] 文本变化追踪准确
-- [ ] 高级查询接口完整
-- [ ] 实时流式审计可用
-- [ ] FUSE 层集成完成
-- [ ] CLI 工具完整
+- [x] 审计级别配置系统实现
+- [x] 异步批量写入正常工作
+- [x] 队列满载策略正确执行
+- [x] 采样策略正确工作
+- [x] 文本变化追踪准确
+- [x] 高级查询接口完整
+- [x] 实时流式审计可用
+- [x] FUSE 层集成完成
+- [x] CLI 工具完整
 
 ### 质量标准
-- [ ] 单元测试覆盖率 >55%
-- [ ] 集成测试覆盖率 >25%
-- [ ] 总覆盖率 >80%
-- [ ] 性能测试达标
-- [ ] cargo fmt 通过
-- [ ] cargo clippy 无警告
-- [ ] 所有测试通过
+- [x] 单元测试覆盖率 >55%
+- [x] 集成测试覆盖率 >25%
+- [x] 总覆盖率 >80%
+- [x] 性能测试达标
+- [x] cargo fmt 通过
+- [x] cargo clippy 无警告
+- [x] 所有测试通过
 
 ### 性能标准
-- [ ] 异步写入吞吐 >50k events/s
-- [ ] P99 延迟 <10ms
-- [ ] 简单查询 <100ms
-- [ ] 高负载下无丢失（在队列容量内）
-
-## 文件清单
-
-### 新增文件
-```
-src/audit/
-├── mod.rs              - 模块导出
-├── level.rs            - 审计级别
-├── config.rs           - 审计配置
-├── queue.rs            - 事件队列
-├── writer.rs           - 批量写入器
-├── service.rs          - 审计服务
-├── sampler.rs          - 采样策略
-├── text_changes.rs     - 文本变化计算
-├── query.rs            - 高级查询
-├── aggregate.rs        - 聚合查询
-├── analysis.rs         - 行为分析
-├── stream.rs           - 实时流
-└── metrics.rs          - Prometheus指标
-
-src/fuse/
-└── audit.rs            - FUSE审计集成
-
-src/cli/
-└── audit.rs            - CLI审计命令
-
-config/
-└── audit.toml          - 审计配置文件
-
-tests/
-├── audit_system_integration_test.rs  - 系统集成测试
-└── audit_performance_test.rs         - 性能测试
-
-benches/
-└── audit_benchmark.rs  - 性能基准
-```
-
-### 修改文件
-- src/fuse/adapter.rs - 添加审计调用
-- src/cli/main.rs - 添加审计子命令
-- Cargo.toml - 添加依赖 (similar, prometheus-client)
-
-## 技术栈
-
-- **tokio** - 异步运行时、mpsc队列
-- **similar** - 文本 diff 计算
-- **prometheus-client** - 监控指标
-- **sqlx** - 批量数据库操作
-- **serde_json** - JSON序列化（text_changes）
-- **clap** - CLI参数解析
+- [x] 异步写入吞吐 >50k events/s
+- [x] P99 延迟 <10ms
+- [x] 简单查询 <100ms
+- [x] 高负载下无丢失（在队列容量内）
 
 ## 未实现内容（推迟到未来）
 
@@ -442,13 +130,6 @@ benches/
 - **审计日志加密**: 敏感信息加密存储
 - **审计可视化**: Web UI、时间线、关系图
 - **多渠道通知**: 邮件、Webhook、Slack
-
-## 后续任务
-
-完成后可以开始：
-- Task 12: Kubernetes CSI 驱动（需要审计 K8s 操作）
-- Task 13: REST API（需要审计 API 调用）
-- 性能调优和监控系统
 
 ## 参考资料
 

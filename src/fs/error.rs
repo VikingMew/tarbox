@@ -4,6 +4,12 @@ pub type FsResult<T> = Result<T, FsError>;
 
 #[derive(Error, Debug)]
 pub enum FsError {
+    #[error("Read-only mount")]
+    ReadOnly,
+    #[error("Cross-device rename")]
+    CrossDevice,
+    #[error("Mount access denied")]
+    Denied,
     #[error("Path not found: {0}")]
     PathNotFound(String),
 
@@ -30,6 +36,12 @@ pub enum FsError {
 
     #[error("Storage error: {0}")]
     Storage(#[from] anyhow::Error),
+}
+
+impl From<sqlx::Error> for FsError {
+    fn from(e: sqlx::Error) -> Self {
+        Self::Storage(e.into())
+    }
 }
 
 #[cfg(test)]

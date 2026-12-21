@@ -1,0 +1,17 @@
+[audit]
+level = "standard"
+queue_size = 8192
+batch_size = 256
+batch_timeout_ms = 2
+text_diff = true
+max_diff_bytes = 1048576
+
+[audit.sampling]
+read_operations = 1.0
+getattr_operations = 1.0
+list_operations = 1.0
+
+[[audit.rules]]
+path = "/sensitive/*"
+level = "full"
+rate = 1.0

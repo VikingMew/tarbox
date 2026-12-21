@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use crate::Timestamp;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -34,8 +34,8 @@ pub struct PublishedMount {
     pub description: Option<String>,
     pub target: PublishTarget,
     pub scope: PublishScope,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
 }
 
 /// Input for publishing a mount
@@ -56,7 +56,7 @@ pub struct UpdatePublishInput {
 }
 
 /// Filter for querying published mounts
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct PublishedMountFilter {
     pub scope: Option<String>,         // "public" or "all"
     pub owner_tenant_id: Option<Uuid>, // Filter by owner

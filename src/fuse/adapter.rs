@@ -125,6 +125,14 @@ impl FuseAdapter {
         Self { backend, runtime, inode_map: Arc::new(RwLock::new(InodeMap::new())) }
     }
 
+    fn open_flags(&self, req: &Request) -> u32 {
+        if self.block_on(req, self.backend.direct_io()) {
+            fuser::consts::FOPEN_DIRECT_IO
+        } else {
+            0
+        }
+    }
+
     /// Get path from inode
     fn get_path(&self, inode: u64) -> Result<String, libc::c_int> {
         let map = self.inode_map.read().unwrap();
@@ -135,14 +143,19 @@ impl FuseAdapter {
     ///
     /// This uses block_in_place to allow blocking on the current runtime,
     /// which is safe because FUSE runs callbacks on separate threads.
-    fn block_on<F, T>(&self, future: F) -> T
+    fn block_on<F, T>(&self, req: &Request, future: F) -> T
     where
         F: std::future::Future<Output = T>,
     {
         // block_in_place allows us to block the current thread while still
         // allowing the runtime to make progress on other tasks. This is safe
         // because fuser spawns threads for handling FUSE operations.
-        tokio::task::block_in_place(|| self.runtime.block_on(future))
+        tokio::task::block_in_place(|| {
+            self.runtime.block_on(crate::audit::ACTOR.scope(
+                ("fuse", req.uid() as i32, req.gid() as i32, Some(req.pid() as i32)),
+                future,
+            ))
+        })
     }
 
     /// Convert FsError to errno
@@ -176,15 +189,14 @@ impl FuseAdapter {
     }
 }
 
-/// Convert chrono DateTime to SystemTime
-fn datetime_to_systemtime(dt: chrono::DateTime<chrono::Utc>) -> SystemTime {
-    UNIX_EPOCH + Duration::from_secs(dt.timestamp() as u64)
+/// Convert UTC timestamp to SystemTime
+fn datetime_to_systemtime(dt: crate::Timestamp) -> SystemTime {
+    dt.into()
 }
 
-/// Convert SystemTime to chrono DateTime
-fn systemtime_to_datetime(st: SystemTime) -> chrono::DateTime<chrono::Utc> {
-    let duration = st.duration_since(UNIX_EPOCH).unwrap_or(Duration::ZERO);
-    chrono::DateTime::from_timestamp(duration.as_secs() as i64, 0).unwrap_or_else(chrono::Utc::now)
+/// Convert SystemTime to UTC timestamp
+fn systemtime_to_datetime(st: SystemTime) -> crate::Timestamp {
+    st.into()
 }
 
 /// Default TTL for file attributes (1 second)
@@ -211,10 +223,19 @@ impl Filesystem for FuseAdapter {
 
     /// Look up a directory entry by name
     fn lookup(&mut self, _req: &Request, parent: u64, name: &OsStr, reply: ReplyEntry) {
+        let started = std::time::Instant::now();
+        let audit_path = self.get_path(parent).unwrap_or_else(|_| format!("inode:{}", parent));
+        let audit_path = format!("{}/{}", audit_path.trim_end_matches('/'), name.to_string_lossy());
+        let audit = |errno| {
+            self.block_on(_req, self.backend.audit_callback("lookup", &audit_path, started, errno))
+        };
+
         let name = match name.to_str() {
             Some(n) => n,
             None => {
-                reply.error(libc::EINVAL);
+                let errno = libc::EINVAL;
+                audit(Some(errno));
+                reply.error(errno);
                 return;
             }
         };
@@ -222,7 +243,9 @@ impl Filesystem for FuseAdapter {
         let parent_path = match self.get_path(parent) {
             Ok(p) => p,
             Err(e) => {
-                reply.error(e);
+                let errno = e;
+                audit(Some(errno));
+                reply.error(errno);
                 return;
             }
         };
@@ -235,7 +258,7 @@ impl Filesystem for FuseAdapter {
         };
 
         // Get file attributes
-        let result = self.block_on(self.backend.get_attr(&path));
+        let result = self.block_on(_req, self.backend.get_attr(&path));
 
         match result {
             Ok(attr) => {
@@ -250,34 +273,48 @@ impl Filesystem for FuseAdapter {
                 attr.inode = inode;
 
                 let fuse_attr = Self::to_fuse_attr(&attr, ENTRY_TTL);
+                audit(None);
                 reply.entry(&ENTRY_TTL, &fuse_attr, 0);
             }
             Err(e) => {
-                reply.error(Self::error_to_errno(e));
+                let errno = Self::error_to_errno(e);
+                audit(Some(errno));
+                reply.error(errno);
             }
         }
     }
 
     /// Get file attributes
     fn getattr(&mut self, _req: &Request, ino: u64, _fh: Option<u64>, reply: ReplyAttr) {
+        let started = std::time::Instant::now();
+        let audit_path = self.get_path(ino).unwrap_or_else(|_| format!("inode:{}", ino));
+        let audit = |errno| {
+            self.block_on(_req, self.backend.audit_callback("getattr", &audit_path, started, errno))
+        };
+
         let path = match self.get_path(ino) {
             Ok(p) => p,
             Err(e) => {
-                reply.error(e);
+                let errno = e;
+                audit(Some(errno));
+                reply.error(errno);
                 return;
             }
         };
 
-        let result = self.block_on(self.backend.get_attr(&path));
+        let result = self.block_on(_req, self.backend.get_attr(&path));
 
         match result {
             Ok(mut attr) => {
                 attr.inode = ino; // Use FUSE inode
                 let fuse_attr = Self::to_fuse_attr(&attr, ATTR_TTL);
+                audit(None);
                 reply.attr(&ATTR_TTL, &fuse_attr);
             }
             Err(e) => {
-                reply.error(Self::error_to_errno(e));
+                let errno = Self::error_to_errno(e);
+                audit(Some(errno));
+                reply.error(errno);
             }
         }
     }
@@ -301,10 +338,18 @@ impl Filesystem for FuseAdapter {
         _flags: Option<u32>,
         reply: ReplyAttr,
     ) {
+        let started = std::time::Instant::now();
+        let audit_path = self.get_path(ino).unwrap_or_else(|_| format!("inode:{}", ino));
+        let audit = |errno| {
+            self.block_on(_req, self.backend.audit_callback("setattr", &audit_path, started, errno))
+        };
+
         let path = match self.get_path(ino) {
             Ok(p) => p,
             Err(e) => {
-                reply.error(e);
+                let errno = e;
+                audit(Some(errno));
+                reply.error(errno);
                 return;
             }
         };
@@ -312,26 +357,29 @@ impl Filesystem for FuseAdapter {
         // Convert TimeOrNow to DateTime
         let atime_dt = atime.map(|t| match t {
             TimeOrNow::SpecificTime(st) => systemtime_to_datetime(st),
-            TimeOrNow::Now => chrono::Utc::now(),
+            TimeOrNow::Now => crate::Timestamp::now(),
         });
 
         let mtime_dt = mtime.map(|t| match t {
             TimeOrNow::SpecificTime(st) => systemtime_to_datetime(st),
-            TimeOrNow::Now => chrono::Utc::now(),
+            TimeOrNow::Now => crate::Timestamp::now(),
         });
 
         let set_attr = SetAttr { mode, uid, gid, size, atime: atime_dt, mtime: mtime_dt };
 
-        let result = self.block_on(self.backend.set_attr(&path, set_attr));
+        let result = self.block_on(_req, self.backend.set_attr(&path, set_attr));
 
         match result {
             Ok(mut attr) => {
                 attr.inode = ino;
                 let fuse_attr = Self::to_fuse_attr(&attr, ATTR_TTL);
+                audit(None);
                 reply.attr(&ATTR_TTL, &fuse_attr);
             }
             Err(e) => {
-                reply.error(Self::error_to_errno(e));
+                let errno = Self::error_to_errno(e);
+                audit(Some(errno));
+                reply.error(errno);
             }
         }
     }
@@ -348,22 +396,33 @@ impl Filesystem for FuseAdapter {
         _lock_owner: Option<u64>,
         reply: ReplyData,
     ) {
+        let started = std::time::Instant::now();
+        let audit_path = self.get_path(ino).unwrap_or_else(|_| format!("inode:{}", ino));
+        let audit = |errno| {
+            self.block_on(_req, self.backend.audit_callback("read", &audit_path, started, errno))
+        };
+
         let path = match self.get_path(ino) {
             Ok(p) => p,
             Err(e) => {
-                reply.error(e);
+                let errno = e;
+                audit(Some(errno));
+                reply.error(errno);
                 return;
             }
         };
 
-        let result = self.block_on(self.backend.read_file(&path, offset as u64, size));
+        let result = self.block_on(_req, self.backend.read_file(&path, offset as u64, size));
 
         match result {
             Ok(data) => {
+                audit(None);
                 reply.data(&data);
             }
             Err(e) => {
-                reply.error(Self::error_to_errno(e));
+                let errno = Self::error_to_errno(e);
+                audit(Some(errno));
+                reply.error(errno);
             }
         }
     }
@@ -381,22 +440,33 @@ impl Filesystem for FuseAdapter {
         _lock_owner: Option<u64>,
         reply: ReplyWrite,
     ) {
+        let started = std::time::Instant::now();
+        let audit_path = self.get_path(ino).unwrap_or_else(|_| format!("inode:{}", ino));
+        let audit = |errno| {
+            self.block_on(_req, self.backend.audit_callback("write", &audit_path, started, errno))
+        };
+
         let path = match self.get_path(ino) {
             Ok(p) => p,
             Err(e) => {
-                reply.error(e);
+                let errno = e;
+                audit(Some(errno));
+                reply.error(errno);
                 return;
             }
         };
 
-        let result = self.block_on(self.backend.write_file(&path, offset as u64, data));
+        let result = self.block_on(_req, self.backend.write_file(&path, offset as u64, data));
 
         match result {
             Ok(written) => {
+                audit(None);
                 reply.written(written);
             }
             Err(e) => {
-                reply.error(Self::error_to_errno(e));
+                let errno = Self::error_to_errno(e);
+                audit(Some(errno));
+                reply.error(errno);
             }
         }
     }
@@ -411,10 +481,19 @@ impl Filesystem for FuseAdapter {
         _umask: u32,
         reply: ReplyEntry,
     ) {
+        let started = std::time::Instant::now();
+        let audit_path = self.get_path(parent).unwrap_or_else(|_| format!("inode:{}", parent));
+        let audit_path = format!("{}/{}", audit_path.trim_end_matches('/'), name.to_string_lossy());
+        let audit = |errno| {
+            self.block_on(_req, self.backend.audit_callback("mkdir", &audit_path, started, errno))
+        };
+
         let name = match name.to_str() {
             Some(n) => n,
             None => {
-                reply.error(libc::EINVAL);
+                let errno = libc::EINVAL;
+                audit(Some(errno));
+                reply.error(errno);
                 return;
             }
         };
@@ -422,7 +501,9 @@ impl Filesystem for FuseAdapter {
         let parent_path = match self.get_path(parent) {
             Ok(p) => p,
             Err(e) => {
-                reply.error(e);
+                let errno = e;
+                audit(Some(errno));
+                reply.error(errno);
                 return;
             }
         };
@@ -433,7 +514,7 @@ impl Filesystem for FuseAdapter {
             format!("{}/{}", parent_path, name)
         };
 
-        let result = self.block_on(self.backend.create_dir(&path, mode));
+        let result = self.block_on(_req, self.backend.create_dir(&path, mode));
 
         match result {
             Ok(attr) => {
@@ -446,20 +527,32 @@ impl Filesystem for FuseAdapter {
                 attr.inode = inode;
 
                 let fuse_attr = Self::to_fuse_attr(&attr, ENTRY_TTL);
+                audit(None);
                 reply.entry(&ENTRY_TTL, &fuse_attr, 0);
             }
             Err(e) => {
-                reply.error(Self::error_to_errno(e));
+                let errno = Self::error_to_errno(e);
+                audit(Some(errno));
+                reply.error(errno);
             }
         }
     }
 
     /// Remove a directory
     fn rmdir(&mut self, _req: &Request, parent: u64, name: &OsStr, reply: ReplyEmpty) {
+        let started = std::time::Instant::now();
+        let audit_path = self.get_path(parent).unwrap_or_else(|_| format!("inode:{}", parent));
+        let audit_path = format!("{}/{}", audit_path.trim_end_matches('/'), name.to_string_lossy());
+        let audit = |errno| {
+            self.block_on(_req, self.backend.audit_callback("rmdir", &audit_path, started, errno))
+        };
+
         let name = match name.to_str() {
             Some(n) => n,
             None => {
-                reply.error(libc::EINVAL);
+                let errno = libc::EINVAL;
+                audit(Some(errno));
+                reply.error(errno);
                 return;
             }
         };
@@ -467,7 +560,9 @@ impl Filesystem for FuseAdapter {
         let parent_path = match self.get_path(parent) {
             Ok(p) => p,
             Err(e) => {
-                reply.error(e);
+                let errno = e;
+                audit(Some(errno));
+                reply.error(errno);
                 return;
             }
         };
@@ -478,7 +573,7 @@ impl Filesystem for FuseAdapter {
             format!("{}/{}", parent_path, name)
         };
 
-        let result = self.block_on(self.backend.remove_dir(&path));
+        let result = self.block_on(_req, self.backend.remove_dir(&path));
 
         match result {
             Ok(_) => {
@@ -488,10 +583,13 @@ impl Filesystem for FuseAdapter {
                 if let Some(inode) = inode_to_remove {
                     self.inode_map.write().unwrap().remove(inode);
                 }
+                audit(None);
                 reply.ok();
             }
             Err(e) => {
-                reply.error(Self::error_to_errno(e));
+                let errno = Self::error_to_errno(e);
+                audit(Some(errno));
+                reply.error(errno);
             }
         }
     }
@@ -505,15 +603,23 @@ impl Filesystem for FuseAdapter {
         offset: i64,
         mut reply: ReplyDirectory,
     ) {
+        let started = std::time::Instant::now();
+        let audit_path = self.get_path(ino).unwrap_or_else(|_| format!("inode:{}", ino));
+        let audit = |errno| {
+            self.block_on(_req, self.backend.audit_callback("readdir", &audit_path, started, errno))
+        };
+
         let path = match self.get_path(ino) {
             Ok(p) => p,
             Err(e) => {
-                reply.error(e);
+                let errno = e;
+                audit(Some(errno));
+                reply.error(errno);
                 return;
             }
         };
 
-        let result = self.block_on(self.backend.read_dir(&path));
+        let result = self.block_on(_req, self.backend.read_dir(&path));
 
         match result {
             Ok(entries) => {
@@ -557,10 +663,13 @@ impl Filesystem for FuseAdapter {
                     }
                 }
 
+                audit(None);
                 reply.ok();
             }
             Err(e) => {
-                reply.error(Self::error_to_errno(e));
+                let errno = Self::error_to_errno(e);
+                audit(Some(errno));
+                reply.error(errno);
             }
         }
     }
@@ -576,10 +685,19 @@ impl Filesystem for FuseAdapter {
         _flags: i32,
         reply: ReplyCreate,
     ) {
+        let started = std::time::Instant::now();
+        let audit_path = self.get_path(parent).unwrap_or_else(|_| format!("inode:{}", parent));
+        let audit_path = format!("{}/{}", audit_path.trim_end_matches('/'), name.to_string_lossy());
+        let audit = |errno| {
+            self.block_on(_req, self.backend.audit_callback("create", &audit_path, started, errno))
+        };
+
         let name = match name.to_str() {
             Some(n) => n,
             None => {
-                reply.error(libc::EINVAL);
+                let errno = libc::EINVAL;
+                audit(Some(errno));
+                reply.error(errno);
                 return;
             }
         };
@@ -587,7 +705,9 @@ impl Filesystem for FuseAdapter {
         let parent_path = match self.get_path(parent) {
             Ok(p) => p,
             Err(e) => {
-                reply.error(e);
+                let errno = e;
+                audit(Some(errno));
+                reply.error(errno);
                 return;
             }
         };
@@ -598,7 +718,7 @@ impl Filesystem for FuseAdapter {
             format!("{}/{}", parent_path, name)
         };
 
-        let result = self.block_on(self.backend.create_file(&path, mode));
+        let result = self.block_on(_req, self.backend.create_file(&path, mode));
 
         match result {
             Ok(attr) => {
@@ -611,10 +731,13 @@ impl Filesystem for FuseAdapter {
                 attr.inode = inode;
 
                 let fuse_attr = Self::to_fuse_attr(&attr, ENTRY_TTL);
-                reply.created(&ENTRY_TTL, &fuse_attr, 0, 0, 0);
+                audit(None);
+                reply.created(&ENTRY_TTL, &fuse_attr, 0, 0, self.open_flags(_req));
             }
             Err(e) => {
-                reply.error(Self::error_to_errno(e));
+                let errno = Self::error_to_errno(e);
+                audit(Some(errno));
+                reply.error(errno);
             }
         }
     }
@@ -629,8 +752,17 @@ impl Filesystem for FuseAdapter {
         flags: u32,
         reply: ReplyEmpty,
     ) {
+        let started = std::time::Instant::now();
+        let audit_path = self.get_path(parent).unwrap_or_else(|_| format!("inode:{}", parent));
+        let audit_path = format!("{}/{}", audit_path.trim_end_matches('/'), name.to_string_lossy());
+        let audit = |errno| {
+            self.block_on(_req, self.backend.audit_callback("rename", &audit_path, started, errno))
+        };
+
         if flags != 0 {
-            reply.error(libc::EOPNOTSUPP);
+            let errno = libc::EOPNOTSUPP;
+            audit(Some(errno));
+            reply.error(errno);
             return;
         }
         let child = |ino, name: &OsStr| -> Result<String, i32> {
@@ -639,7 +771,8 @@ impl Filesystem for FuseAdapter {
         };
         let result = child(parent, name).and_then(|from| {
             let to = child(newparent, newname)?;
-            self.block_on(self.backend.rename_file(&from, &to)).map_err(Self::error_to_errno)?;
+            self.block_on(_req, self.backend.rename_file(&from, &to))
+                .map_err(Self::error_to_errno)?;
             let mut map = self.inode_map.write().unwrap();
             if let Some(ino) = map.path_to_inode.remove(&from) {
                 map.insert(ino, to);
@@ -647,18 +780,33 @@ impl Filesystem for FuseAdapter {
             Ok(())
         });
         match result {
-            Ok(()) => reply.ok(),
-            Err(code) => reply.error(code),
+            Ok(()) => {
+                audit(None);
+                reply.ok()
+            }
+            Err(code) => {
+                audit(Some(code));
+                reply.error(code)
+            }
         }
     }
 
     /// Remove a file
     fn unlink(&mut self, _req: &Request, parent: u64, name: &OsStr, reply: ReplyEmpty) {
+        let started = std::time::Instant::now();
+        let audit_path = self.get_path(parent).unwrap_or_else(|_| format!("inode:{}", parent));
+        let audit_path = format!("{}/{}", audit_path.trim_end_matches('/'), name.to_string_lossy());
+        let audit = |errno| {
+            self.block_on(_req, self.backend.audit_callback("unlink", &audit_path, started, errno))
+        };
+
         eprintln!("FUSE unlink: parent={}, name={:?}", parent, name);
         let name = match name.to_str() {
             Some(n) => n,
             None => {
-                reply.error(libc::EINVAL);
+                let errno = libc::EINVAL;
+                audit(Some(errno));
+                reply.error(errno);
                 return;
             }
         };
@@ -666,7 +814,9 @@ impl Filesystem for FuseAdapter {
         let parent_path = match self.get_path(parent) {
             Ok(p) => p,
             Err(e) => {
-                reply.error(e);
+                let errno = e;
+                audit(Some(errno));
+                reply.error(errno);
                 return;
             }
         };
@@ -677,7 +827,7 @@ impl Filesystem for FuseAdapter {
             format!("{}/{}", parent_path, name)
         };
 
-        let result = self.block_on(self.backend.delete_file(&path));
+        let result = self.block_on(_req, self.backend.delete_file(&path));
 
         match result {
             Ok(_) => {
@@ -687,19 +837,29 @@ impl Filesystem for FuseAdapter {
                 if let Some(inode) = inode_to_remove {
                     self.inode_map.write().unwrap().remove(inode);
                 }
+                audit(None);
                 reply.ok();
             }
             Err(e) => {
-                reply.error(Self::error_to_errno(e));
+                let errno = Self::error_to_errno(e);
+                audit(Some(errno));
+                reply.error(errno);
             }
         }
     }
 
     /// Open a file
     fn open(&mut self, _req: &Request, _ino: u64, _flags: i32, reply: ReplyOpen) {
+        let started = std::time::Instant::now();
+        let audit_path = self.get_path(_ino).unwrap_or_else(|_| format!("inode:{}", _ino));
+        let audit = |errno| {
+            self.block_on(_req, self.backend.audit_callback("open", &audit_path, started, errno))
+        };
+
         // For now, we don't maintain file handles
         // Just return a dummy file handle
-        reply.opened(0, 0);
+        audit(None);
+        reply.opened(0, self.open_flags(_req));
     }
 
     /// Release (close) a file
@@ -713,16 +873,30 @@ impl Filesystem for FuseAdapter {
         _flush: bool,
         reply: ReplyEmpty,
     ) {
+        let started = std::time::Instant::now();
+        let audit_path = self.get_path(_ino).unwrap_or_else(|_| format!("inode:{}", _ino));
+        let audit = |errno| {
+            self.block_on(_req, self.backend.audit_callback("release", &audit_path, started, errno))
+        };
+
         // Nothing to do for now
+        audit(None);
         reply.ok();
     }
 
     /// Get filesystem statistics
     fn statfs(&mut self, _req: &Request, _ino: u64, reply: ReplyStatfs) {
-        let result = self.block_on(self.backend.statfs());
+        let started = std::time::Instant::now();
+        let audit_path = self.get_path(_ino).unwrap_or_else(|_| format!("inode:{}", _ino));
+        let audit = |errno| {
+            self.block_on(_req, self.backend.audit_callback("statfs", &audit_path, started, errno))
+        };
+
+        let result = self.block_on(_req, self.backend.statfs());
 
         match result {
             Ok(stats) => {
+                audit(None);
                 reply.statfs(
                     stats.blocks,
                     stats.bfree,
@@ -735,7 +909,9 @@ impl Filesystem for FuseAdapter {
                 );
             }
             Err(e) => {
-                reply.error(Self::error_to_errno(e));
+                let errno = Self::error_to_errno(e);
+                audit(Some(errno));
+                reply.error(errno);
             }
         }
     }
@@ -787,7 +963,7 @@ mod tests {
 
     #[test]
     fn test_datetime_conversion() {
-        let dt = chrono::Utc::now();
+        let dt = crate::Timestamp::now();
         let st = datetime_to_systemtime(dt);
         let dt2 = systemtime_to_datetime(st);
 

@@ -1,3 +1,4 @@
+mod cli;
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use std::sync::Arc;
@@ -23,6 +24,53 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Archive pending events and publish independent hash receipts.
+    Anchor(tarbox::archive::Worker),
+    /// Verify record archives against an independent witness without database access.
+    VerifyArchive(tarbox::archive::Trust),
+    /// Capture tenant controls and fully witnessed ledger state before backup.
+    RecoveryCheckpoint(tarbox::archive::Trust),
+    /// Reconcile an isolated restored database against a trusted checkpoint.
+    VerifyRecovery(tarbox::archive::Recovery),
+    /// Verify and extract an offline review bundle, optionally including a PDF.
+    ExportArchive(tarbox::archive::Export),
+    /// Write canonical policy bytes to stdout for independent approval.
+    PolicyMessage {
+        #[arg(long)]
+        tenant_id: Uuid,
+        #[arg(long)]
+        administrator: Uuid,
+        #[arg(long)]
+        record_class: String,
+        #[arg(long)]
+        expires_at: tarbox::Timestamp,
+    },
+    /// Validate and append a policy. Prints its SHA-256 pin.
+    PublishPolicy {
+        #[arg(long)]
+        message: std::path::PathBuf,
+    },
+    /// Serve controlled records behind a gateway using TARBOX_RECORD_GATEWAY_TOKEN.
+    ServeRecords {
+        #[arg(long)]
+        tenant_id: Uuid,
+        #[arg(long)]
+        policy_pin: String,
+        #[arg(long, default_value = "127.0.0.1:8081")]
+        listen: std::net::SocketAddr,
+    },
+    /// Query a tenant's append-only filesystem log as JSON Lines.
+    Audit(cli::audit::Audit),
+    /// Serve tenant administration only, using TARBOX_ADMIN_TOKEN.
+    ServeAdmin {
+        #[arg(long, default_value = "127.0.0.1:8082")]
+        listen: std::net::SocketAddr,
+    },
+    /// Serve one tenant using TARBOX_API_TOKEN or TARBOX_FILE_GATEWAY_TOKEN.
+    Serve {
+        #[arg(long, default_value = "127.0.0.1:8080")]
+        listen: std::net::SocketAddr,
+    },
     #[command(about = "Initialize database schema")]
     Init,
 
@@ -79,10 +127,27 @@ enum Commands {
         path: String,
     },
 
-    #[command(about = "Mount filesystem via FUSE")]
+    /// Snapshot selected mounts or all working mounts.
+    Snapshot(cli::Snapshot),
+    /// Publish a working mount or fixed snapshot, or list publications.
+    Publish(cli::Publication),
+    /// Withdraw a named mount publication.
+    Unpublish {
+        #[arg(long, short)]
+        mount: String,
+    },
+    /// Discover and administer published layers.
+    #[command(subcommand)]
+    Layer(cli::Layer),
+    #[command(
+        about = "Mount via FUSE or manage a tenant composition",
+        subcommand_precedence_over_arg = true
+    )]
     Mount {
         #[arg(help = "Mount point directory")]
-        mountpoint: String,
+        mountpoint: Option<String>,
+        #[command(subcommand)]
+        action: Option<cli::Mount>,
 
         #[arg(long, help = "Allow other users to access")]
         allow_other: bool,
@@ -151,11 +216,10 @@ async fn main() -> Result<()> {
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| "tarbox=info".into()),
         )
-        .with(tracing_subscriber::fmt::layer())
+        .with(tracing_subscriber::fmt::layer().with_writer(std::io::stderr))
         .init();
 
     let cli = Cli::parse();
-
     let config = DatabaseConfig {
         url: std::env::var("DATABASE_URL")
             .unwrap_or_else(|_| "postgres://postgres:postgres@localhost:5432/tarbox".into()),
@@ -164,6 +228,91 @@ async fn main() -> Result<()> {
     };
 
     match cli.command {
+        Commands::Anchor(worker) => worker.run(&sqlx::PgPool::connect(&config.url).await?).await,
+        Commands::VerifyArchive(trust) => trust.verify(),
+        Commands::RecoveryCheckpoint(trust) => {
+            trust.checkpoint(&sqlx::PgPool::connect(&config.url).await?).await
+        }
+        Commands::VerifyRecovery(recovery) => {
+            recovery.verify(&sqlx::PgPool::connect(&config.url).await?).await
+        }
+        Commands::ExportArchive(export) => export.run(),
+        Commands::PolicyMessage { tenant_id, administrator, record_class, expires_at } => {
+            use std::io::Write;
+            let bytes = tarbox::policy::message(
+                &sqlx::PgPool::connect(&config.url).await?,
+                tenant_id,
+                administrator,
+                &record_class,
+                expires_at,
+            )
+            .await?;
+            std::io::stdout().write_all(&bytes)?;
+            Ok(())
+        }
+        Commands::PublishPolicy { message } => {
+            let pin = tarbox::policy::publish(
+                &sqlx::PgPool::connect(&config.url).await?,
+                &std::fs::read(message)?,
+            )
+            .await?;
+            println!("{pin}");
+            Ok(())
+        }
+        Commands::ServeRecords { tenant_id, policy_pin, listen } => {
+            let app = tarbox::policy::router(
+                sqlx::PgPool::connect(&config.url).await?,
+                tenant_id,
+                policy_pin,
+                &std::env::var("TARBOX_RECORD_GATEWAY_TOKEN")?,
+            )
+            .await?;
+            let listener = tokio::net::TcpListener::bind(listen).await?;
+            axum::serve(listener, app)
+                .with_graceful_shutdown(async {
+                    let _ = tokio::signal::ctrl_c().await;
+                })
+                .await?;
+            Ok(())
+        }
+        Commands::Audit(cmd) => {
+            let tenant = get_tenant_id(&config, &cli.tenant).await?;
+            cmd.run(&sqlx::PgPool::connect(&config.url).await?, tenant).await
+        }
+        Commands::ServeAdmin { listen } => {
+            let app = tarbox::api::admin_router(
+                sqlx::PgPool::connect(&config.url).await?,
+                &std::env::var("TARBOX_ADMIN_TOKEN")?,
+            )?;
+            let listener = tokio::net::TcpListener::bind(listen).await?;
+            axum::serve(listener, app)
+                .with_graceful_shutdown(async {
+                    let _ = tokio::signal::ctrl_c().await;
+                })
+                .await?;
+            Ok(())
+        }
+        Commands::Serve { listen } => {
+            let id = get_tenant_id(&config, &cli.tenant).await?;
+            let pool = DatabasePool::new(&config).await?;
+            FileSystem::new(pool.pool(), id).await?;
+            let app = if std::env::var_os("TARBOX_FILE_GATEWAY_TOKEN").is_some() {
+                tarbox::api::gateway_router(
+                    pool.pool().clone(),
+                    id,
+                    &std::env::var("TARBOX_FILE_GATEWAY_TOKEN")?,
+                )?
+            } else {
+                tarbox::api::router(pool.pool().clone(), id, &std::env::var("TARBOX_API_TOKEN")?)?
+            };
+            let listener = tokio::net::TcpListener::bind(listen).await?;
+            axum::serve(listener, app)
+                .with_graceful_shutdown(async {
+                    let _ = tokio::signal::ctrl_c().await;
+                })
+                .await?;
+            Ok(())
+        }
         Commands::Init => {
             let pool = DatabasePool::new(&config).await?;
             pool.run_migrations().await?;
@@ -251,7 +400,14 @@ async fn main() -> Result<()> {
             println!("Change: {}", inode.ctime);
             Ok(())
         }
-        Commands::Mount { mountpoint, allow_other, allow_root, read_only } => {
+        cmd @ (Commands::Snapshot(_)
+        | Commands::Publish(_)
+        | Commands::Unpublish { .. }
+        | Commands::Layer(_)
+        | Commands::Mount { action: Some(_), .. }) => cli::run(cmd, &config.url, cli.tenant).await,
+        Commands::Mount { mountpoint, allow_other, allow_root, read_only, .. } => {
+            let mountpoint = mountpoint
+                .ok_or_else(|| anyhow::anyhow!("Provide a FUSE mountpoint or mount command"))?;
             let tenant_id = get_tenant_id(&config, &cli.tenant).await?;
             let pool = DatabasePool::new(&config).await?;
 
@@ -353,14 +509,7 @@ async fn get_tenant_id(config: &DatabaseConfig, tenant_name: &Option<String>) ->
         .ok_or_else(|| anyhow::anyhow!("--tenant option is required for file operations"))?;
 
     let pool = DatabasePool::new(config).await?;
-    let tenant_ops = TenantOperations::new(pool.pool());
-
-    let tenant = tenant_ops
-        .get_by_name(name)
-        .await?
-        .ok_or_else(|| anyhow::anyhow!("Tenant not found: {}", name))?;
-
-    Ok(tenant.tenant_id)
+    cli::tenant(pool.pool(), name).await
 }
 
 async fn handle_csi_command(

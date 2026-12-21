@@ -214,7 +214,7 @@ pub struct FileVersion {
     pub change_type: ChangeType,
     pub inode_id: InodeId,
     pub size_delta: Option<i64>,
-    pub created_at: chrono::DateTime<chrono::Utc>,
+    pub created_at: crate::Timestamp,
 }
 
 /// Get the parent path of a given path.
@@ -351,7 +351,7 @@ mod tests {
             change_type: ChangeType::Add,
             inode_id: 100,
             size_delta: Some(1024),
-            created_at: chrono::Utc::now(),
+            created_at: crate::Timestamp::now(),
         };
         assert_eq!(version.layer_name, "v1.0");
         assert_eq!(version.inode_id, 100);
@@ -366,7 +366,7 @@ mod tests {
             change_type: ChangeType::Modify,
             inode_id: 200,
             size_delta: Some(-512),
-            created_at: chrono::Utc::now(),
+            created_at: crate::Timestamp::now(),
         };
         assert!(matches!(version.change_type, ChangeType::Modify));
         assert_eq!(version.size_delta, Some(-512));
@@ -380,7 +380,7 @@ mod tests {
             change_type: ChangeType::Delete,
             inode_id: 300,
             size_delta: None,
-            created_at: chrono::Utc::now(),
+            created_at: crate::Timestamp::now(),
         };
         assert!(matches!(version.change_type, ChangeType::Delete));
         assert!(version.size_delta.is_none());

@@ -9,7 +9,7 @@ Tarbox 的文档分为三个主要部分：
 ### 1. 用户文档（本目录 docs/）
 面向最终用户的使用指南和参考文档。
 
-**当前状态**: 文档正在完善中，大部分内容已在主 README 中提供。
+[REST 接口](rest.md) · [文件审计](audit.md) · [文件系统组合](composition.md) · [受控记录](records.md) · [归档与恢复](record-archive.md)
 
 ### 2. 技术规范（spec/）
 面向开发者的技术设计文档和架构说明。
@@ -35,7 +35,7 @@ Tarbox 的文档分为三个主要部分：
 
 1. **[主 README](../README.md)** - 项目概述和快速开始
 2. **[快速开始](#快速开始)** - 5 分钟上手指南（见下文）
-3. **[CLI 参考](../README.md#cli-命令当前可用)** - 命令行工具使用
+3. **[CLI 参考](../README_zh.md)** - 命令行工具使用
 
 ### 开发者
 
@@ -51,7 +51,7 @@ Tarbox 的文档分为三个主要部分：
 
 ### 前置要求
 
-- Rust 1.92+ (Edition 2024)
+- Rust 1.100+ (Edition 2024)
 - PostgreSQL 16+
 - FUSE (Linux: libfuse3, macOS: macFUSE)
 
@@ -63,7 +63,8 @@ git clone https://github.com/vikingmew/tarbox.git
 cd tarbox
 
 # 构建
-cargo build --release
+cargo build --release --locked
+export PATH="$PWD/target/release:$PATH"
 
 # 设置数据库连接
 export DATABASE_URL=postgres://postgres:postgres@localhost:5432/tarbox
@@ -80,6 +81,7 @@ tarbox tenant create myagent
 
 # 3. 创建文件和目录
 tarbox --tenant myagent mkdir /data
+tarbox --tenant myagent touch /data/config.txt
 tarbox --tenant myagent write /data/config.txt "key=value"
 tarbox --tenant myagent cat /data/config.txt
 
@@ -90,7 +92,7 @@ cat /mnt/tarbox/data/test.txt
 tarbox umount /mnt/tarbox
 ```
 
-完整的命令列表请查看 [主 README](../README.md#cli-命令当前可用)。
+完整的命令列表请查看 [主 README](../README_zh.md)。
 
 ---
 
@@ -99,7 +101,7 @@ tarbox umount /mnt/tarbox
 ### 用户指南
 
 - **[快速开始](#快速开始)** - 5 分钟上手（本页）
-- **[CLI 参考](../README.md#cli-命令当前可用)** - 完整命令文档
+- **[CLI 参考](../README_zh.md)** - 完整命令文档
 - **[配置](../CLAUDE.md)** - 配置选项说明
 
 ### 技术文档
@@ -134,4 +136,4 @@ tarbox umount /mnt/tarbox
 
 **注意**: Tarbox 目前处于活跃开发阶段。
 - ✅ **已完成**: 核心功能（PostgreSQL 存储、CLI 工具、FUSE 挂载）和高级存储数据库层（审计、分层、文本优化）
-- 🚧 **开发中**: 文件系统与高级存储的集成（COW、diff、hooks）
+- ✅ **已完成** 文件系统组合、REST 与审计运维接口。通用文件 gRPC 尚未实现。

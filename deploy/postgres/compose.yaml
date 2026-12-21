@@ -1,0 +1,30 @@
+name: tarbox-audited
+services:
+  postgres:
+    build: .
+    environment:
+      POSTGRES_DB: tarbox
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set database password}
+      PGBACKREST_REPO1_CIPHER_PASS: ${PGBACKREST_REPO1_CIPHER_PASS:?Set repository passphrase}
+    command:
+      - postgres
+      - -c
+      - shared_preload_libraries=pgaudit
+      - -c
+      - archive_mode=on
+      - -c
+      - archive_command=pgbackrest --stanza=tarbox archive-push %p
+    ports:
+      - "127.0.0.1:55432:5432"
+    volumes:
+      - data:/var/lib/postgresql/data
+      - repo:/var/lib/pgbackrest
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres", "-d", "tarbox"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+volumes:
+  data:
+  repo:

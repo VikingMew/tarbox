@@ -1,4 +1,3 @@
-#![cfg(feature = "experimental-composition")]
 use tarbox::{
     composition::{ResolvedSource, resolver::DefaultPathResolver},
     storage::{models::mount_entry::*, models::published_mount::*, *},
@@ -57,7 +56,7 @@ async fn published_chain_tracks_rotation_and_checks_access() -> anyhow::Result<(
     assert!(
         matches!(resolve().await?.source,ResolvedSource::Layer{layer_id,..} if layer_id==next.layer_id)
     );
-    mounts
+    let denied = mounts
         .create_mount_entry(
             reader,
             entry(
@@ -65,9 +64,14 @@ async fn published_chain_tracks_rotation_and_checks_access() -> anyhow::Result<(
                 MountSource::Layer { source_mount_id: id, layer_id: None, subpath: None },
             ),
         )
-        .await?;
+        .await;
+    assert!(denied.is_err());
     assert!(resolver.resolve_stored(&pool, reader, "/private/file".as_ref()).await.is_err());
-    assert!(tarbox::fs::FileSystem::new(&pool, reader).await.is_err());
+    let fs = tarbox::fs::FileSystem::new(&pool, reader).await?;
+    assert!(matches!(
+        fs.read_file("/private/file").await,
+        Err(tarbox::fs::FsError::PathNotFound(_))
+    ));
     tenants.delete(reader).await?;
     tenants.delete(owner).await?;
     Ok(())

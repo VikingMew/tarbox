@@ -3,8 +3,8 @@ use async_trait::async_trait;
 #[cfg(any(test, feature = "mockall"))]
 use mockall::automock;
 
+use crate::Timestamp;
 use crate::types::{BlockId, InodeId, LayerId, TenantId};
-use chrono::{DateTime, Utc};
 
 use super::models::{
     AuditLog, AuditStats, CreateAuditLogInput, CreateBlockInput, CreateInodeInput,
@@ -67,8 +67,8 @@ pub trait AuditLogRepository: Send + Sync {
     async fn aggregate_stats(
         &self,
         tenant_id: TenantId,
-        start: DateTime<Utc>,
-        end: DateTime<Utc>,
+        start: Timestamp,
+        end: Timestamp,
     ) -> Result<AuditStats>;
 }
 
@@ -89,20 +89,16 @@ pub trait LayerRepository: Send + Sync {
     async fn set_current_layer(&self, tenant_id: TenantId, layer_id: LayerId) -> Result<()>;
 
     // Mount-level layer chains (Task 21)
-    #[cfg(feature = "experimental-composition")]
     async fn create_initial_layers(
         &self,
         tenant_id: uuid::Uuid,
         mount_entry_id: uuid::Uuid,
     ) -> Result<(Layer, Layer)>;
 
-    #[cfg(feature = "experimental-composition")]
     async fn get_mount_layers(&self, mount_entry_id: uuid::Uuid) -> Result<Vec<Layer>>;
 
-    #[cfg(feature = "experimental-composition")]
     async fn get_working_layer(&self, mount_entry_id: uuid::Uuid) -> Result<Option<Layer>>;
 
-    #[cfg(feature = "experimental-composition")]
     async fn create_snapshot(
         &self,
         mount_entry_id: uuid::Uuid,
@@ -110,7 +106,6 @@ pub trait LayerRepository: Send + Sync {
         description: Option<String>,
     ) -> Result<Layer>;
 
-    #[cfg(feature = "experimental-composition")]
     async fn batch_snapshot(
         &self,
         tenant_id: uuid::Uuid,
@@ -155,7 +150,7 @@ pub trait TextBlockRepository: Send + Sync {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::Utc;
+    use crate::Timestamp;
     use uuid::Uuid;
 
     #[test]
@@ -226,7 +221,7 @@ mod tests {
     #[test]
     fn test_tenant_struct_fields() {
         let tenant_id = Uuid::new_v4();
-        let now = Utc::now();
+        let now = Timestamp::now();
         let tenant = Tenant {
             tenant_id,
             tenant_name: "test".to_string(),
@@ -242,7 +237,7 @@ mod tests {
     #[test]
     fn test_inode_struct_construction() {
         let tenant_id = Uuid::new_v4();
-        let now = Utc::now();
+        let now = Timestamp::now();
         let inode = Inode {
             inode_id: 42,
             tenant_id,
@@ -265,7 +260,7 @@ mod tests {
     fn test_datablock_struct_construction() {
         let tenant_id = Uuid::new_v4();
         let block_id = Uuid::new_v4();
-        let now = Utc::now();
+        let now = Timestamp::now();
         let data = vec![0u8; 4096];
         let block = DataBlock {
             block_id,
@@ -284,9 +279,7 @@ mod tests {
 }
 
 // ============================================================================
-#[cfg(feature = "experimental-composition")]
 pub use composition::*;
-#[cfg(feature = "experimental-composition")]
 mod composition {
     use super::*;
     // Mount Entry Repository (Filesystem Composition - Task 19)

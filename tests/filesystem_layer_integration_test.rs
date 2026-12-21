@@ -18,7 +18,9 @@ async fn setup_test_db() -> Result<DatabasePool> {
         max_connections: 5,
         min_connections: 1,
     };
-    DatabasePool::new(&config).await
+    let pool = DatabasePool::new(&config).await?;
+    pool.run_migrations().await?;
+    Ok(pool)
 }
 
 async fn cleanup_tenant(pool: &DatabasePool, tenant_name: &str) -> Result<()> {
