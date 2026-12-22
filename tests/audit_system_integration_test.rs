@@ -253,16 +253,17 @@ async fn mount_atomicity_and_text(p: PgPool) -> Result<()> {
 #[sqlx::test]
 async fn timed_sample_and_flush_preserve_tail(p: PgPool) -> Result<()> {
     let t = setup(&p).await?;
+    // Keep all three database reads in one window even under coverage instrumentation.
     let writer = Writer::with_config(
         &p,
-        AuditConfig::parse("[audit]\nqueue_size=1\n[audit.sampling]\nsmart_window_ms=100")?,
+        AuditConfig::parse("[audit]\nqueue_size=1\n[audit.sampling]\nsmart_window_ms=2000")?,
     )?;
     let fs = FileSystem::with_writer(&p, t, writer.clone()).await?;
     fs.create_file("/window").await?;
     for _ in 0..3 {
         fs.read_file("/window").await?;
     }
-    tokio::time::timeout(std::time::Duration::from_secs(4), async {
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
         loop {
             let n: i64 =
                 sqlx::query_scalar("SELECT count(*) FROM audit_logs WHERE operation='read'")
