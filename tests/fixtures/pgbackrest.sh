@@ -10,10 +10,10 @@ backup() { pgbackrest --stanza=tarbox "$@"; }
 case "$1" in
 start)
     initdb -D primary --username=postgres --auth-local=trust --auth-host=reject --no-locale -E UTF8 >/dev/null
-    mkdir repo lock
+    mkdir repo lock spool
     sed -e "s|/var/lib/pgbackrest|$PWD/repo|" -e "s|/var/lib/postgresql/data|$PWD/primary|" \
         -e "s|/var/run/postgresql|$PWD|" "$base/pgbackrest.conf" >pgbackrest.conf
-    printf '\n[global]\nlock-path=%s/lock\nrepo1-cipher-pass=%s\n' "$PWD" "$(openssl rand -hex 32)" >>pgbackrest.conf
+    printf '\n[global]\nlock-path=%s/lock\nspool-path=%s/spool\nrepo1-cipher-pass=%s\n' "$PWD" "$PWD" "$(openssl rand -hex 32)" >>pgbackrest.conf
     cat >>primary/postgresql.conf <<CONFIG
 listen_addresses=''
 unix_socket_directories='$PWD'
