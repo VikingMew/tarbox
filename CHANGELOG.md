@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-23
+
+### Fixed
+
+- Use a private pgBackRest spool directory during recovery tests so unprivileged runners can restore backups.
+- Allow more time for audit sampling tests under coverage instrumentation while preserving the event count assertion.
+
 ## [0.2.0] - 2026-12-21
 
 ### Added
@@ -158,6 +165,7 @@ Back up PostgreSQL before running `tarbox init`. Review [record gateway migratio
 
 - **0.1.0** - Project setup and architecture design ✅
 - **0.2.0** - Filesystem composition, audit, REST APIs and controlled records
+- **0.2.1** - Recovery and audit test reliability
 - **0.3.0** - Layered filesystem
 - **0.4.0** - Audit system
 - **0.5.0** - Text optimization
@@ -185,6 +193,7 @@ When adding entries:
 - Group changes by type (Added, Changed, Deprecated, Removed, Fixed, Security)
 - Keep entries concise but descriptive
 
-[Unreleased]: https://github.com/vikingmew/tarbox/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/vikingmew/tarbox/compare/v0.2.1...HEAD
+[0.2.1]: https://github.com/vikingmew/tarbox/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/vikingmew/tarbox/compare/v0.1.1...v0.2.0
 [0.1.0]: https://github.com/vikingmew/tarbox/releases/tag/v0.1.0
